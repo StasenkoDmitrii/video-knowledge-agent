@@ -2,6 +2,7 @@
 #ADMIN_ID
 #STORAGE_CHANNEL_ID
 
+from config import BOT_TOKEN, ADMIN_ID, STORAGE_CHANNEL_ID
 import asyncio
 from datetime import date, datetime
 import logging
@@ -25,9 +26,6 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-STORAGE_CHANNEL_ID = int(os.getenv("STORAGE_CHANNEL_ID", "0"))
 
 router = Router()
 
@@ -798,8 +796,6 @@ async def video_kind_wrong(message: Message):
 
 async def main():
     logging.basicConfig(level=logging.INFO)
-    if not BOT_TOKEN:
-        raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
