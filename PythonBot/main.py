@@ -7,6 +7,8 @@ from datetime import date, datetime
 import logging
 import os
 import html
+import sys
+from pathlib import Path
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram import Bot, Dispatcher, F, Router
@@ -24,6 +26,12 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
+
+# При запуске файлом Python добавляет в путь импорта только каталог скрипта.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ml import ml_generate_answer, ml_process_video
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
@@ -225,20 +233,6 @@ async def db_revoke_headman_rights(user_id: int) -> None:
         USERS_DB[user_id]["is_headman"] = False
     logging.info("Права старосты сняты у пользователя %s", user_id)
     #Снятие прав старосты (изменение данных о пользователе в базе данных)
-
-
-async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
-    refs = "\n".join(
-        f"• {f['lecture_date']}, таймкод {f['timecode']}" for f in fragments
-    )
-    return f"Поиск ответа на вопрос: «{question}» в конспектах (заглушка)\n\nИсточники:\n{refs}"
-    #Генерация ответа по найденным фрагментам из коспектов при помощи ИИ
-
-
-async def ml_process_video(video_id: int, file_id: str, channel_message_id: int) -> None:
-    logging.info("Видео %s (сообщение %s в канале) передано агенту",
-                 video_id, channel_message_id)
-    #Передача видео-файла ИИ-агенту
 
 
 class Screen(StatesGroup):
