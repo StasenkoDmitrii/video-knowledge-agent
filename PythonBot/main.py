@@ -1,14 +1,15 @@
 #BOT_TOKEN
 #ADMIN_ID
-#STORAGE_CHANNEL_ID
 
 import asyncio
+import json
 from datetime import date, datetime
 import logging
 import os
 import html
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram import Bot, Dispatcher, F, Router
@@ -31,13 +32,14 @@ from aiogram.types import (
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ml import ml_generate_answer, ml_process_video
+from ml import ml_embed_texts, ml_generate_answer, ml_process_video, ml_make_notes
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-STORAGE_CHANNEL_ID = int(os.getenv("STORAGE_CHANNEL_ID", "0"))
 
 router = Router()
+transcription_lock = asyncio.Lock()
+embedding_lock = asyncio.Lock()
 
 BTN_BACK = "Назад"
 BTN_FAQ = "Ответы на вопросы"
@@ -54,7 +56,7 @@ BTN_PRACTICE = "Практика"
 #ЗАГЛУШКИ----------------------------------------------------------------------------------------------
 
 async def db_find_group(group_name: str) -> dict:
-    known = {"бивт-25-6-1"}
+    known = {"демо-01"}
     if group_name.strip().lower() in known:
         return {"id": 1, "name": group_name.strip().upper()}
     return None
@@ -82,6 +84,7 @@ async def db_save_pending_question(user_id: int, question: str, admin_message_id
         "question": question,
         "admin_message_id": admin_message_id,
     }
+    save_database()
     return _question_seq
     #Сохранение нового вопроса пользователя, ожидающего ответа админа, в базу данных
 
@@ -96,6 +99,7 @@ async def db_answer_question(question_id: int, answer: str, publish: bool) -> No
             del PENDING_QUESTIONS[key]
             if publish:
                 FAQ_DB.append({"q": q["question"], "a": answer})
+            save_database()
             break
     #Сохранение ответа админа в базу данных
 
@@ -116,40 +120,73 @@ async def db_get_rules(group_id: int, subject_id: int) -> str:
 
 async def db_set_rules(group_id: int, subject_id: int, text: str, updated_by: int) -> None:
     RULES_DB[(group_id, subject_id)] = text
+    save_database()
     #Сохранение регламента предмета для группы в базе данных
 
 
-async def db_search_fragments(subject_id: int, question: str) -> list[dict]:
-    return [
-        {"lecture_date": "10.09.2026", "timecode": "00:12:30", "text": "Фрагмент 1 (заглушка)"},
-        {"lecture_date": "17.09.2026", "timecode": "00:45:10", "text": "Фрагмент 2 (заглушка)"},
+async def db_index_fragments(fragments: list[dict]) -> None:
+    async with embedding_lock:
+        missing = [f for f in fragments if f["text"].strip() and not f.get("embedding")]
+        if not missing:
+            return
+        vectors = await asyncio.to_thread(ml_embed_texts, [f["text"] for f in missing])
+        for fragment, vector in zip(missing, vectors, strict=True):
+            fragment["embedding"] = vector
+        try:
+            save_database()
+        except OSError:
+            for fragment in missing:
+                fragment.pop("embedding", None)
+            raise
+
+
+async def db_search_fragments(group_id: int, subject_id: int, question: str) -> list[dict]:
+    import numpy as np
+
+    videos = await db_get_videos(group_id, subject_id)
+    candidates = [
+        (video, fragment)
+        for video in videos
+        for fragment in video["fragments"]
+        if fragment["text"].strip()
     ]
-    #Поиск фрагментов лекций предмета, близких по смыслу к вопросу
+    if not candidates or not question.strip():
+        return []
+
+    await db_index_fragments([fragment for _, fragment in candidates])
+    async with embedding_lock:
+        query, = await asyncio.to_thread(ml_embed_texts, [question], is_query=True)
+    matrix = np.asarray([f["embedding"] for _, f in candidates], dtype=np.float32)
+    scores = matrix @ np.asarray(query, dtype=np.float32)
+    # Один и тот же текст может встречаться в нескольких загруженных лекциях.
+    results = {}
+    for index in np.argsort(-scores, kind="stable"):
+        video, fragment = candidates[index]
+        text = fragment["text"].strip()
+        if text not in results:
+            if len(results) == 5:
+                continue
+            results[text] = {"text": text, "locations": []}
+        start = fragment["timestamp"][0]
+        timecode = "не определён"
+        if start is not None:
+            minutes, seconds = divmod(int(start), 60)
+            hours, minutes = divmod(minutes, 60)
+            timecode = f"{hours:02}:{minutes:02}:{seconds:02}"
+        results[text]["locations"].append({
+            "title": video["title"],
+            "lecture_date": video["lecture_date"].strftime("%d.%m.%Y"),
+            "timecode": timecode,
+        })
+    return list(results.values())
 
 
 async def db_get_dates(group_id: int, subject_id: int, kind: str) -> list[dict]:
-    if kind == "lectures":
-        videos = await db_get_videos(group_id, subject_id)
-        return [
-            {"id": v["id"],
-             "title": f"{v['lecture_date']:%d.%m.%Y} - {v['title']} ({v['kind']})"}
-            for v in videos
-        ]
+    videos = await db_get_videos(group_id, subject_id)
     return [
-        {"id": 1, "title": "10.09.2026 - Введение"},
-        {"id": 2, "title": "17.09.2026 - Типы данных"},
-        {"id": 3, "title": "24.09.2026 - Функции"},
+        {"id": v["id"], "title": f"{v['lecture_date']:%d.%m.%Y} - {v['title']} ({v['kind']})"}
+        for v in videos if kind == "lectures" or v["notes"]
     ]
-    #Получение дат и тем для существующих конспектов, лекций из базы данных
-
-
-async def db_get_lecture_or_note(subject_id: int, kind: str, item_id: int) -> dict:
-    return {
-        "title": f"Урок №{item_id}",
-        "url": f"https://example.com/{kind}/{item_id}",
-        "text": "Содержимое конспекта (заглушка).",
-    }
-    #Получение материала по выбранной дате из базы данных
 
 
 async def db_user_has_upload_rights(user_id: int) -> bool:
@@ -166,7 +203,7 @@ async def db_save_video(
     kind: str,
     title: str,
     lecture_date: date,
-    channel_message_id: int,
+    file_id: str,
     uploaded_by: int,
 ) -> int:
     global _video_seq
@@ -178,9 +215,12 @@ async def db_save_video(
         "kind": kind,
         "title": title,
         "lecture_date": lecture_date,
-        "channel_message_id": channel_message_id,
+        "file_id": file_id,
+        "fragments": [],
+        "notes": "",
         "uploaded_by": uploaded_by,
     }
+    save_database()
     return _video_seq
     #Сохранение метаданных видео в базу данных
 
@@ -200,11 +240,52 @@ async def db_get_video(video_id: int) -> dict | None:
 
 
 USERS_DB: dict[int, dict] = {}
+DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "database.json"
+
+
+def save_database() -> None:
+    data = {
+        "videos": [
+            {**video, "lecture_date": video["lecture_date"].isoformat()}
+            for video in VIDEOS_DB.values()
+        ],
+        "users": list(USERS_DB.values()),
+        "rules": [
+            {"group_id": group, "subject_id": subject, "text": text}
+            for (group, subject), text in RULES_DB.items()
+        ],
+        "faq": FAQ_DB,
+        "pending_questions": list(PENDING_QUESTIONS.values()),
+        "question_seq": _question_seq,
+    }
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temporary = DATABASE_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(DATABASE_PATH)
+
+
+def load_database() -> None:
+    global VIDEOS_DB, USERS_DB, RULES_DB, FAQ_DB, PENDING_QUESTIONS, _video_seq, _question_seq
+    if not DATABASE_PATH.exists():
+        save_database()
+        return
+    data = json.loads(DATABASE_PATH.read_text(encoding="utf-8"))
+    VIDEOS_DB = {
+        v["id"]: {**v, "lecture_date": date.fromisoformat(v["lecture_date"])}
+        for v in data["videos"]
+    }
+    USERS_DB = {u["user_id"]: u for u in data["users"]}
+    RULES_DB = {(r["group_id"], r["subject_id"]): r["text"] for r in data["rules"]}
+    FAQ_DB = data["faq"]
+    PENDING_QUESTIONS = {q["admin_message_id"]: q for q in data["pending_questions"]}
+    _question_seq = data["question_seq"]
+    _video_seq = max(VIDEOS_DB, default=0)
 
 async def db_register_user(user_id: int, username: str | None, full_name: str) -> None:
     user = USERS_DB.setdefault(user_id, {"user_id": user_id, "is_headman": False})
     user["username"] = username
     user["full_name"] = full_name
+    save_database()
     #Добавление пользователя в базу данных
 
 
@@ -224,6 +305,7 @@ async def db_is_headman(user_id: int) -> bool:
 async def db_grant_headman_rights(user_id: int) -> None:
     user = USERS_DB.setdefault(user_id, {"user_id": user_id, "username": None, "full_name": ""})
     user["is_headman"] = True
+    save_database()
     logging.info("Права старосты выданы пользователю %s", user_id)
     #Выдача прав старосты (изменение данных о пользователе в базе данных)
 
@@ -231,6 +313,7 @@ async def db_grant_headman_rights(user_id: int) -> None:
 async def db_revoke_headman_rights(user_id: int) -> None:
     if user_id in USERS_DB:
         USERS_DB[user_id]["is_headman"] = False
+        save_database()
     logging.info("Права старосты сняты у пользователя %s", user_id)
     #Снятие прав старосты (изменение данных о пользователе в базе данных)
 
@@ -310,7 +393,7 @@ async def cmd_start(message: Message, state: FSMContext):
     await message.answer(
         "Это ИИ-агент базы знаний для студентов.\n"
         "Помогу найти лекции, конспекты и ответить на вопросы по материалам.\n\n"
-        "Для начала введите номер вашей учебной группы(заглушка, только бивт-25-6-1):",
+        "Для начала введите номер вашей учебной группы(заглушка, только демо-01):",
         reply_markup=ReplyKeyboardRemove(),
     )
 
@@ -614,7 +697,12 @@ async def ask_back(message: Message, state: FSMContext):
 async def process_question(message: Message, state: FSMContext):
     data = await state.get_data()
     wait = await message.answer("Ищу ответ в материалах...")
-    fragments = await db_search_fragments(data["subject_id"], message.text)
+    try:
+        fragments = await db_search_fragments(data["group_id"], data["subject_id"], message.text)
+    except Exception:
+        logging.exception("Ошибка поиска по материалам")
+        await wait.edit_text("Не удалось выполнить поиск по материалам. Попробуйте позже.")
+        return
     answer = await ml_generate_answer(message.text, fragments)
     await wait.edit_text(answer)
 
@@ -659,10 +747,10 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
             await message.answer("Видео не найдено.")
             return
         try:
-            await bot.copy_message(
+            await bot.send_video(
                 chat_id=message.chat.id,
-                from_chat_id=STORAGE_CHANNEL_ID,
-                message_id=video["channel_message_id"],
+                video=video["file_id"],
+                parse_mode=None,
                 caption=f"{video['kind']}: {video['title']}\n{video['lecture_date']:%d.%m.%Y}",
             )
         except TelegramAPIError:
@@ -670,11 +758,9 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
             await message.answer("Не удалось получить видео. Попробуйте позже.")
         return
 
-    item = await db_get_lecture_or_note(data["subject_id"], kind, item_id)
-
-    await message.answer(f"<b>{item['title']}</b>\n{item['text']}\n\n{item['url']}")
-    if kind == "notes":
-        doc = BufferedInputFile(item["text"].encode("utf-8"), filename=f"{item['title']}.txt")
+    video = await db_get_video(item_id)
+    if video and video["notes"]:
+        doc = BufferedInputFile(video["notes"].encode("utf-8"), filename=f"{video['title']}.txt")
         await message.answer_document(doc)
 
 
@@ -682,9 +768,6 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
 async def act_video(message: Message, state: FSMContext):
     if not await db_user_has_upload_rights(message.from_user.id):
         await message.answer("Нет прав старосты или администратора.")
-        return
-    if not STORAGE_CHANNEL_ID:
-        await message.answer("Канал-хранилище видео не настроен (STORAGE_CHANNEL_ID).")
         return
     await state.set_state(Screen.video)
     await message.answer("Отправьте видео лекции или практики:",
@@ -698,8 +781,7 @@ async def video_back(message: Message, state: FSMContext):
 
 @router.message(Screen.video, F.video)
 async def receive_video(message: Message, state: FSMContext):
-    await state.update_data(pending_msg_id=message.message_id,
-                            pending_file_id=message.video.file_id)
+    await state.update_data(pending_file_id=message.video.file_id)
     await state.set_state(Screen.video_title)
     await message.answer("Введите название лекции (практики), например: Типы данных",
                          reply_markup=back_kb())
@@ -753,36 +835,47 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
     title = data["pending_title"]
     lecture_date = date.fromisoformat(data["pending_date"])
 
-    try:
-        sent = await bot.copy_message(
-            chat_id=STORAGE_CHANNEL_ID,
-            from_chat_id=message.chat.id,
-            message_id=data["pending_msg_id"],
-            caption=(f"{data['group_name']} | {data['subject_name']}\n"
-                     f"{kind}: {title}\n{lecture_date:%d.%m.%Y}"),
-        )
-    except TelegramAPIError:
-        logging.exception("Не удалось отправить видео в канал-хранилище")
-        await message.answer("Не удалось сохранить видео в канал. Проверьте, что бот "
-                             "добавлен в канал как администратор с правом публикации.")
-        await go_actions(message, state)
-        return
-
     video_id = await db_save_video(
         group_id=data["group_id"],
         subject_id=data["subject_id"],
         kind=kind,
         title=title,
         lecture_date=lecture_date,
-        channel_message_id=sent.message_id,
+        file_id=data["pending_file_id"],
         uploaded_by=message.from_user.id,
     )
 
-    await ml_process_video(video_id, data["pending_file_id"], sent.message_id)
-
-    await message.answer("Видео сохранено и передано на обработку. "
-                         "Конспект появится после завершения транскрибации.")
+    await message.answer("Видео сохранено. Начинаю расшифровку.")
     await go_actions(message, state)
+    try:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "lecture"
+            await bot.download(data["pending_file_id"], destination=path)
+            async with transcription_lock:
+                chunks = await asyncio.to_thread(ml_process_video, path)
+        VIDEOS_DB[video_id]["fragments"] = chunks
+        save_database()
+    except Exception:
+        logging.exception("Ошибка расшифровки видео %s", video_id)
+        await message.answer("Видео сохранено, но получить расшифровку не удалось.")
+        return
+    await message.answer(f"Расшифровка завершена. Фрагментов: {len(chunks)}.")
+    try:
+        await db_index_fragments(chunks)
+    except Exception:
+        logging.exception("Ошибка индексации видео %s", video_id)
+        await message.answer("Расшифровка сохранена. Индексация повторится при поиске.")
+    try:
+        notes = await ml_make_notes(chunks)
+    except Exception:
+        logging.exception("Ошибка создания конспекта для видео %s", video_id)
+        await message.answer("Расшифровка сохранена, но создать конспект не удалось.")
+        return
+    if notes:
+        VIDEOS_DB[video_id]["notes"] = notes
+        save_database()
+        await message.answer("Конспект готов. Он доступен в разделе «Конспекты».")
+
 
 
 @router.message(Screen.video_kind)
@@ -795,6 +888,7 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
 
+    load_database()
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)

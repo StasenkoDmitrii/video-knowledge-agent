@@ -228,3 +228,4 @@ __marimo__/
 *.wav
 *.m4a
 data/
+.idea/

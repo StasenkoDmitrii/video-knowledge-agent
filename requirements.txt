@@ -1,1 +1,5 @@
 aiogram==3.31.0
+transformers>=4.57,<5
+torch>=2.6,<3
+imageio-ffmpeg>=0.6,<1
+numpy>=1.26,<3
