@@ -30,7 +30,7 @@ CREATE TABLE summaries (
     created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
--- UNIQUE (user_id, name) already indexes subjects by user_id.
+-- Ограничение UNIQUE (user_id, name) уже создаёт индекс с user_id первым столбцом.
 CREATE INDEX lectures_subject_id_idx ON lectures (subject_id);
 
 CREATE FUNCTION update_lecture_metadata()
@@ -70,7 +70,7 @@ FOR EACH ROW
 WHEN (OLD.content IS DISTINCT FROM NEW.content)
 EXECUTE FUNCTION delete_outdated_summary();
 
--- Pass the content_version read with the lecture text before generating a summary.
+-- Передайте версию, прочитанную вместе с текстом лекции до генерации конспекта.
 CREATE PROCEDURE save_summary(
     p_telegram_id bigint,
     p_lecture_id bigint,
@@ -82,8 +82,8 @@ AS $$
 DECLARE
     current_content_version bigint;
 BEGIN
-    -- Hold the row lock until the summary is saved so a concurrent edit cannot
-    -- invalidate the version between the check and the write.
+    -- Блокировка строки защищает текст лекции от изменений между проверкой
+    -- версии и сохранением конспекта.
     SELECT l.content_version
     INTO current_content_version
     FROM lectures AS l
