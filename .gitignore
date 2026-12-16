@@ -153,7 +153,6 @@ activemq-data/
 .env
 .envrc
 .venv
-env/
 venv/
 ENV/
 env.bak/
@@ -228,3 +227,6 @@ __marimo__/
 *.wav
 *.m4a
 data/
+
+*.idea
+*.idea/

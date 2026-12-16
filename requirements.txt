@@ -5,3 +5,5 @@ python-dotenv==1.2.4
 imageio-ffmpeg==0.8.2
 transformers==5.27.1
 torch==2.15.0
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+llama-cpp-python==0.3.38
