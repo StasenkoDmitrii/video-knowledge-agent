@@ -51,15 +51,30 @@ def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[flo
 
 @cache
 def _answer_generator():
-    from transformers import pipeline
+    import torch
+    from huggingface_hub import hf_hub_download
+    from llama_cpp import Llama
 
-    return pipeline("text-generation", model="Qwen/Qwen2.5-1.5B-Instruct", **_device_options())
+    model_path = hf_hub_download(
+        repo_id="Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        filename="qwen2.5-1.5b-instruct-q4_k_m.gguf",
+    )
+    return Llama(
+        model_path=model_path,
+        n_ctx=4096,  # хватит с запасом под 6000 символов текста + системный промпт
+        n_gpu_layers=-1 if torch.cuda.is_available() else 0,
+        verbose=False,
+    )
 
 
-def _generate(messages: list[dict]) -> str:
-    output = _answer_generator()(messages, max_new_tokens=384, do_sample=False,
-                                 return_full_text=False)
-    return output[0]["generated_text"]
+def _generate(messages: list[dict], response_format: dict | None = None) -> str:
+    output = _answer_generator().create_chat_completion(
+        messages=messages,
+        max_tokens=384,
+        temperature=0.0,  # аналог do_sample=False
+        response_format=response_format,
+    )
+    return output["choices"][0]["message"]["content"]
 
 
 def _parse_lecture_answer(response: str) -> tuple[str, list] | None:
@@ -117,14 +132,10 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
     ]
     try:
         async with _answer_lock:
-            response = await asyncio.to_thread(_generate, messages)
+            response = await asyncio.to_thread(
+                _generate, messages, response_format={"type": "json_object"}
+            )
             result = _parse_lecture_answer(response)
-            if result is None:
-                # Последнее сообщение assistant становится началом ответа в chat pipeline.
-                prefix = '{"answer":"'
-                retry = messages + [{"role": "assistant", "content": prefix}]
-                continuation = await asyncio.to_thread(_generate, retry)
-                result = _parse_lecture_answer(prefix + continuation)
     except Exception:
         logging.exception("Ошибка генерации ответа по лекциям")
         return "Не удалось получить ответ от модели. Попробуйте позже."
