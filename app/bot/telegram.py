@@ -1,13 +1,15 @@
 #BOT_TOKEN
 #ADMIN_ID
-#STORAGE_CHANNEL_ID
 
-from config import BOT_TOKEN, ADMIN_ID, STORAGE_CHANNEL_ID
+from app.database import queries
+from app.ml.pipeline import ml_generate_answer, ml_process_video, ml_make_notes
+from app.config import BOT_TOKEN, ADMIN_ID
 import asyncio
 from datetime import date, datetime
 import logging
-import os
 import html
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from aiogram.exceptions import TelegramAPIError
 from aiogram.fsm.context import FSMContext
 from aiogram import Bot, Dispatcher, F, Router
@@ -26,8 +28,8 @@ from aiogram.types import (
     ReplyKeyboardRemove,
 )
 
-
 router = Router()
+transcription_lock = asyncio.Lock()
 
 BTN_BACK = "Назад"
 BTN_FAQ = "Ответы на вопросы"
@@ -40,204 +42,6 @@ BTN_LECTURES = "Лекции"
 BTN_NOTES = "Конспекты"
 BTN_LECTURE = "Лекция"
 BTN_PRACTICE = "Практика"
-
-#ЗАГЛУШКИ----------------------------------------------------------------------------------------------
-
-async def db_find_group(group_name: str) -> dict:
-    known = {"бивт-25-6-1"}
-    if group_name.strip().lower() in known:
-        return {"id": 1, "name": group_name.strip().upper()}
-    return None
-    #Проверка наличия введённого названия группы group_name в базе данных названий групп
-
-
-FAQ_DB: list[dict] = [
-    {"q": "Где найти домашние задания и сроки сдачи?", "a": "Выберите предмет, затем Регламент."},
-    {"q": "Где найти записи лекций?", "a": "Выберите предмет, затем Лекции."},
-]
-PENDING_QUESTIONS: dict[int, dict] = {}
-_question_seq = 0
-
-async def db_get_faq() -> list[dict]:
-    return list(FAQ_DB)
-    #Получение всех вопросов и ответов из базы данных
-
-
-async def db_save_pending_question(user_id: int, question: str, admin_message_id: int) -> int:
-    global _question_seq
-    _question_seq += 1
-    PENDING_QUESTIONS[admin_message_id] = {
-        "id": _question_seq,
-        "user_id": user_id,
-        "question": question,
-        "admin_message_id": admin_message_id,
-    }
-    return _question_seq
-    #Сохранение нового вопроса пользователя, ожидающего ответа админа, в базу данных
-
-async def db_get_pending_question(admin_message_id: int) -> dict:
-    return PENDING_QUESTIONS.get(admin_message_id)
-    #Поиск неотвеченного вопроса по id сообщения в чате админа в базе данных
-
-
-async def db_answer_question(question_id: int, answer: str, publish: bool) -> None:
-    for key, q in list(PENDING_QUESTIONS.items()):
-        if q["id"] == question_id:
-            del PENDING_QUESTIONS[key]
-            if publish:
-                FAQ_DB.append({"q": q["question"], "a": answer})
-            break
-    #Сохранение ответа админа в базу данных
-
-async def db_get_subjects(group_id: int) -> list[dict]:
-    return [
-        {"id": 1, "name": "Введение в программирование на Python"},
-        {"id": 2, "name": "Алгоритмы и структуры данных"},
-        {"id": 3, "name": "Базы данных"},
-    ]
-    #Поиск существующих в группе предметов из базы данных
-
-RULES_DB: dict[tuple[int, int], str] = {}
-
-async def db_get_rules(group_id: int, subject_id: int) -> str:
-    return RULES_DB.get((group_id, subject_id))
-    #Получение регламента для предмета группы из базы данных
-
-
-async def db_set_rules(group_id: int, subject_id: int, text: str, updated_by: int) -> None:
-    RULES_DB[(group_id, subject_id)] = text
-    #Сохранение регламента предмета для группы в базе данных
-
-
-async def db_search_fragments(subject_id: int, question: str) -> list[dict]:
-    return [
-        {"lecture_date": "10.09.2026", "timecode": "00:12:30", "text": "Фрагмент 1 (заглушка)"},
-        {"lecture_date": "17.09.2026", "timecode": "00:45:10", "text": "Фрагмент 2 (заглушка)"},
-    ]
-    #Поиск фрагментов лекций предмета, близких по смыслу к вопросу
-
-
-async def db_get_dates(group_id: int, subject_id: int, kind: str) -> list[dict]:
-    if kind == "lectures":
-        videos = await db_get_videos(group_id, subject_id)
-        return [
-            {"id": v["id"],
-             "title": f"{v['lecture_date']:%d.%m.%Y} - {v['title']} ({v['kind']})"}
-            for v in videos
-        ]
-    return [
-        {"id": 1, "title": "10.09.2026 - Введение"},
-        {"id": 2, "title": "17.09.2026 - Типы данных"},
-        {"id": 3, "title": "24.09.2026 - Функции"},
-    ]
-    #Получение дат и тем для существующих конспектов, лекций из базы данных
-
-
-async def db_get_lecture_or_note(subject_id: int, kind: str, item_id: int) -> dict:
-    return {
-        "title": f"Урок №{item_id}",
-        "url": f"https://example.com/{kind}/{item_id}",
-        "text": "Содержимое конспекта (заглушка).",
-    }
-    #Получение материала по выбранной дате из базы данных
-
-
-async def db_user_has_upload_rights(user_id: int) -> bool:
-    return user_id == ADMIN_ID or await db_is_headman(user_id)
-    #Проверка наличия прав старосты или администратора по базе данных
-
-
-VIDEOS_DB: dict[int, dict] = {}
-_video_seq = 0
-
-async def db_save_video(
-    group_id: int,
-    subject_id: int,
-    kind: str,
-    title: str,
-    lecture_date: date,
-    channel_message_id: int,
-    uploaded_by: int,
-) -> int:
-    global _video_seq
-    _video_seq += 1
-    VIDEOS_DB[_video_seq] = {
-        "id": _video_seq,
-        "group_id": group_id,
-        "subject_id": subject_id,
-        "kind": kind,
-        "title": title,
-        "lecture_date": lecture_date,
-        "channel_message_id": channel_message_id,
-        "uploaded_by": uploaded_by,
-    }
-    return _video_seq
-    #Сохранение метаданных видео в базу данных
-
-
-async def db_get_videos(group_id: int, subject_id: int) -> list[dict]:
-    videos = [
-        v for v in VIDEOS_DB.values()
-        if v["group_id"] == group_id and v["subject_id"] == subject_id
-    ]
-    return sorted(videos, key=lambda v: v["lecture_date"])
-    #Получение списка всех видео предмета для группы из базы данных, отсортированного по дате занятия
-
-
-async def db_get_video(video_id: int) -> dict | None:
-    return VIDEOS_DB.get(video_id)
-    #Получение видео по айди из базы данных
-
-
-USERS_DB: dict[int, dict] = {}
-
-async def db_register_user(user_id: int, username: str | None, full_name: str) -> None:
-    user = USERS_DB.setdefault(user_id, {"user_id": user_id, "is_headman": False})
-    user["username"] = username
-    user["full_name"] = full_name
-    #Добавление пользователя в базу данных
-
-
-async def db_find_user_by_username(username: str) -> dict | None:
-    for user in USERS_DB.values():
-        if (user.get("username") or "").lower() == username.lower():
-            return user
-    return None
-    #Поиск пользователя по @username из базы данных
-
-
-async def db_is_headman(user_id: int) -> bool:
-    return USERS_DB.get(user_id, {}).get("is_headman", False)
-    #Проверка пользователя на старосту по базе данных
-
-
-async def db_grant_headman_rights(user_id: int) -> None:
-    user = USERS_DB.setdefault(user_id, {"user_id": user_id, "username": None, "full_name": ""})
-    user["is_headman"] = True
-    logging.info("Права старосты выданы пользователю %s", user_id)
-    #Выдача прав старосты (изменение данных о пользователе в базе данных)
-
-
-async def db_revoke_headman_rights(user_id: int) -> None:
-    if user_id in USERS_DB:
-        USERS_DB[user_id]["is_headman"] = False
-    logging.info("Права старосты сняты у пользователя %s", user_id)
-    #Снятие прав старосты (изменение данных о пользователе в базе данных)
-
-
-async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
-    refs = "\n".join(
-        f"• {f['lecture_date']}, таймкод {f['timecode']}" for f in fragments
-    )
-    return f"Поиск ответа на вопрос: «{question}» в конспектах (заглушка)\n\nИсточники:\n{refs}"
-    #Генерация ответа по найденным фрагментам из коспектов при помощи ИИ
-
-
-async def ml_process_video(video_id: int, file_id: str, channel_message_id: int) -> None:
-    logging.info("Видео %s (сообщение %s в канале) передано агенту",
-                 video_id, channel_message_id)
-    #Передача видео-файла ИИ-агенту
-
 
 class Screen(StatesGroup):
     waiting_group = State()     # ввод учебной группы
@@ -255,13 +59,11 @@ class Screen(StatesGroup):
     rules_subject = State()     # /rules: выбор предмета
     rules_text = State()        # /rules: ввод текста регламента
 
-
 def make_kb(rows: list[list[str]]) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         keyboard=[[KeyboardButton(text=t) for t in row] for row in rows],
         resize_keyboard=True,
     )
-
 
 def main_menu_kb() -> ReplyKeyboardMarkup:
     return make_kb([[BTN_SUBJECTS], [BTN_FAQ, BTN_HEADMAN]])
@@ -292,7 +94,7 @@ async def go_main_menu(message: Message, state: FSMContext):
 
 async def go_subjects(message: Message, state: FSMContext):
     data = await state.get_data()
-    subjects = await db_get_subjects(data["group_id"])
+    subjects = await queries.db_get_subjects(data["group_id"])
     await state.update_data(subjects_map={s["name"]: s["id"] for s in subjects})
     await state.set_state(Screen.subjects)
     await message.answer("Выберите предмет:",
@@ -308,13 +110,13 @@ async def go_actions(message: Message, state: FSMContext):
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
-    await db_register_user(message.from_user.id, message.from_user.username,
-                           message.from_user.full_name)
+    await queries.db_register_user(message.from_user.id, message.from_user.username,
+                                   message.from_user.full_name)
     await state.set_state(Screen.waiting_group)
     await message.answer(
         "Это ИИ-агент базы знаний для студентов.\n"
         "Помогу найти лекции, конспекты и ответить на вопросы по материалам.\n\n"
-        "Для начала введите номер вашей учебной группы(заглушка, только бивт-25-6-1):",
+        "Для начала введите номер вашей учебной группы(заглушка, только демо-01):",
         reply_markup=ReplyKeyboardRemove(),
     )
 
@@ -324,7 +126,7 @@ async def is_faq_answer(message: Message):
         return False
     if not message.text or not message.reply_to_message:
         return False
-    pending = await db_get_pending_question(message.reply_to_message.message_id)
+    pending = await queries.db_get_pending_question(message.reply_to_message.message_id)
     return {"pending": pending} if pending else False
 
 
@@ -335,7 +137,7 @@ async def admin_faq_answer(message: Message, bot: Bot, pending: dict):
     if publish:
         text = text.rstrip("!").rstrip() + "."
 
-    await db_answer_question(pending["id"], text, publish)
+    await queries.db_answer_question(pending["id"], text, publish)
 
     intro = ("Администратор ответил на ваш вопрос. Он добавлен в раздел «Ответы на вопросы»:"
              if publish else "Администратор ответил на ваш вопрос:")
@@ -368,7 +170,7 @@ async def cmd_kick(message: Message, command: CommandObject, bot: Bot):
         return
 
     username = args[0].lstrip("@")
-    user = await db_find_user_by_username(username)
+    user = await queries.db_find_user_by_username(username)
     if user is None:
         await message.answer(f"Пользователь @{html.escape(username)} не найден. ")
         return
@@ -376,7 +178,7 @@ async def cmd_kick(message: Message, command: CommandObject, bot: Bot):
         await message.answer(f"@{html.escape(username)} не является старостой.")
         return
 
-    await db_revoke_headman_rights(user["user_id"])
+    await queries.db_revoke_headman_rights(user["user_id"])
     try:
         await bot.send_message(user["user_id"], "Администратор снял с вас права старосты.")
     except TelegramAPIError:
@@ -386,7 +188,7 @@ async def cmd_kick(message: Message, command: CommandObject, bot: Bot):
 
 async def show_rules_subjects(message: Message, state: FSMContext):
     data = await state.get_data()
-    subjects = await db_get_subjects(data["group_id"])
+    subjects = await queries.db_get_subjects(data["group_id"])
     await state.update_data(rules_subjects_map={s["name"]: s["id"] for s in subjects})
     await state.set_state(Screen.rules_subject)
     await message.answer("Для какого предмета вы хотите указать регламент?",
@@ -395,7 +197,7 @@ async def show_rules_subjects(message: Message, state: FSMContext):
 
 @router.message(Command("rules"))
 async def cmd_rules(message: Message, state: FSMContext):
-    if not await db_user_has_upload_rights(message.from_user.id):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
         await message.answer("Команда доступна только старостам.")
         return
     data = await state.get_data()
@@ -420,7 +222,7 @@ async def rules_choose_subject(message: Message, state: FSMContext):
     await state.update_data(rules_subject_id=subject_id, rules_subject_name=message.text)
     await state.set_state(Screen.rules_text)
 
-    current = await db_get_rules(data["group_id"], subject_id)
+    current = await queries.db_get_rules(data["group_id"], subject_id)
     note = "\n\nРегламент для этого предмета уже есть, новый текст заменит его." if current else ""
     await message.answer(
         f"Напишите регламент предмета «{html.escape(message.text)}» одним сообщением "
@@ -437,13 +239,13 @@ async def rules_text_back(message: Message, state: FSMContext):
 
 @router.message(Screen.rules_text, F.text)
 async def rules_save(message: Message, state: FSMContext):
-    if not await db_user_has_upload_rights(message.from_user.id):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
         await message.answer("У вас больше нет прав старосты.")
         await go_main_menu(message, state)
         return
     data = await state.get_data()
-    await db_set_rules(data["group_id"], data["rules_subject_id"],
-                       message.text.strip(), message.from_user.id)
+    await queries.db_set_rules(data["group_id"], data["rules_subject_id"],
+                               message.text.strip(), message.from_user.id)
     await message.answer("Регламент сохранён. Теперь он показывается по кнопке «Регламент» "
                          f"у предмета «{html.escape(data['rules_subject_name'])}» в вашей группе.")
     await go_main_menu(message, state)
@@ -451,10 +253,11 @@ async def rules_save(message: Message, state: FSMContext):
 
 @router.message(Screen.waiting_group, F.text)
 async def process_group(message: Message, state: FSMContext):
-    group = await db_find_group(message.text)
+    group = await queries.db_find_group(message.text)
     if group is None:
         await message.answer("Группа не найдена. Проверьте название и попробуйте ещё раз:")
         return
+    await queries.db_set_user_group(message.from_user.id, group["id"])
     await state.update_data(group_id=group["id"], group_name=group["name"])
     await message.answer(f"Группа {group['name']} найдена.")
     await go_main_menu(message, state)
@@ -462,7 +265,7 @@ async def process_group(message: Message, state: FSMContext):
 
 @router.message(Screen.main_menu, F.text == BTN_FAQ)
 async def menu_faq(message: Message, state: FSMContext):
-    faq = await db_get_faq()
+    faq = await queries.db_get_faq()
     text = "<b>Ответы на вопросы</b>\n\n" + "\n\n".join(
         f"<b>{i}. {html.escape(item['q'])}</b>\n{html.escape(item['a'])}"
         for i, item in enumerate(faq, 1)
@@ -517,7 +320,7 @@ async def faq_new_question(message: Message, state: FSMContext, bot: Bot):
         await go_main_menu(message, state)
         return
 
-    await db_save_pending_question(user.id, message.text, sent.message_id)
+    await queries.db_save_pending_question(user.id, message.text, sent.message_id)
     await message.answer(
         "Ваш вопрос отправлен администратору. Как только он ответит, вопрос и ответ "
         "появятся в разделе «Ответы на вопросы», а я пришлю вам уведомление."
@@ -537,14 +340,15 @@ async def headman_request(message: Message, state: FSMContext, bot: Bot):
         await go_main_menu(message, state)
         return
 
+    request_id = await queries.db_save_headman_request(message.from_user.id, message.text)
     kb = InlineKeyboardBuilder()
-    kb.button(text="Одобрить", callback_data=f"admin:approve:{message.from_user.id}")
-    kb.button(text="Отклонить", callback_data=f"admin:reject:{message.from_user.id}")
+    kb.button(text="Одобрить", callback_data=f"admin:approve:{request_id}")
+    kb.button(text="Отклонить", callback_data=f"admin:reject:{request_id}")
     kb.adjust(2)
     await bot.send_message(
         ADMIN_ID,
-        f"Заявка на права старосты\n"
-        f"От: @{message.from_user.username} (id {message.from_user.id})\n"
+        f"Заявка на права старосты №{request_id}\n"
+        f"От: @{message.from_user.username or 'без username'} (id {message.from_user.id})\n"
         f"Данные: {message.text}",
         reply_markup=kb.as_markup(),
     )
@@ -557,10 +361,16 @@ async def admin_decision(call: CallbackQuery, bot: Bot):
     if call.from_user.id != ADMIN_ID:
         await call.answer("Недостаточно прав", show_alert=True)
         return
-    _, decision, user_id = call.data.split(":")
-    user_id = int(user_id)
+    _, decision, request_id = call.data.split(":")
+    request_id = int(request_id)
+    if decision not in {"approve", "reject"}:
+        await call.answer("Неизвестное действие", show_alert=True)
+        return
+    user_id = await queries.db_decide_headman_request(request_id, decision == "approve")
+    if user_id is None:
+        await call.answer("Заявка уже обработана или не найдена", show_alert=True)
+        return
     if decision == "approve":
-        await db_grant_headman_rights(user_id)
         await bot.send_message(user_id, "Ваша заявка одобрена: вам выданы права старосты.")
         await call.message.edit_text(call.message.text + "\n\nОдобрено")
     else:
@@ -593,7 +403,7 @@ async def actions_back(message: Message, state: FSMContext):
 @router.message(Screen.actions, F.text == BTN_RULES)
 async def act_rules(message: Message, state: FSMContext):
     data = await state.get_data()
-    rules = await db_get_rules(data["group_id"], data["subject_id"])
+    rules = await queries.db_get_rules(data["group_id"], data["subject_id"])
     if not rules:
         await message.answer("Регламент для этого предмета пока не добавлен. "
                              "Староста может добавить его командой /rules.")
@@ -618,14 +428,19 @@ async def ask_back(message: Message, state: FSMContext):
 async def process_question(message: Message, state: FSMContext):
     data = await state.get_data()
     wait = await message.answer("Ищу ответ в материалах...")
-    fragments = await db_search_fragments(data["subject_id"], message.text)
+    try:
+        fragments = await queries.db_search_fragments(data["group_id"], data["subject_id"], message.text)
+    except Exception:
+        logging.exception("Ошибка поиска по материалам")
+        await wait.edit_text("Не удалось выполнить поиск по материалам. Попробуйте позже.")
+        return
     answer = await ml_generate_answer(message.text, fragments)
     await wait.edit_text(answer)
 
 
 async def show_dates(message: Message, state: FSMContext, kind: str):
     data = await state.get_data()
-    dates = await db_get_dates(data["group_id"], data["subject_id"], kind)
+    dates = await queries.db_get_dates(data["group_id"], data["subject_id"], kind)
     await state.update_data(dates_kind=kind, dates_map={d["title"]: d["id"] for d in dates})
     await state.set_state(Screen.dates)
     title = "Лекции" if kind == "lectures" else "Конспекты"
@@ -658,15 +473,15 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
     kind = data["dates_kind"]
 
     if kind == "lectures":
-        video = await db_get_video(item_id)
+        video = await queries.db_get_video(item_id)
         if video is None:
             await message.answer("Видео не найдено.")
             return
         try:
-            await bot.copy_message(
+            await bot.send_video(
                 chat_id=message.chat.id,
-                from_chat_id=STORAGE_CHANNEL_ID,
-                message_id=video["channel_message_id"],
+                video=video["file_id"],
+                parse_mode=None,
                 caption=f"{video['kind']}: {video['title']}\n{video['lecture_date']:%d.%m.%Y}",
             )
         except TelegramAPIError:
@@ -674,21 +489,17 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
             await message.answer("Не удалось получить видео. Попробуйте позже.")
         return
 
-    item = await db_get_lecture_or_note(data["subject_id"], kind, item_id)
-
-    await message.answer(f"<b>{item['title']}</b>\n{item['text']}\n\n{item['url']}")
-    if kind == "notes":
-        doc = BufferedInputFile(item["text"].encode("utf-8"), filename=f"{item['title']}.txt")
+    note = await queries.db_get_note(item_id)
+    if note:
+        filename = f"{note['title']}.txt"
+        doc = BufferedInputFile(note["text"].encode("utf-8"), filename=filename)
         await message.answer_document(doc)
 
 
 @router.message(Screen.actions, F.text == BTN_VIDEO)
 async def act_video(message: Message, state: FSMContext):
-    if not await db_user_has_upload_rights(message.from_user.id):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
         await message.answer("Нет прав старосты или администратора.")
-        return
-    if not STORAGE_CHANNEL_ID:
-        await message.answer("Канал-хранилище видео не настроен (STORAGE_CHANNEL_ID).")
         return
     await state.set_state(Screen.video)
     await message.answer("Отправьте видео лекции или практики:",
@@ -702,8 +513,7 @@ async def video_back(message: Message, state: FSMContext):
 
 @router.message(Screen.video, F.video)
 async def receive_video(message: Message, state: FSMContext):
-    await state.update_data(pending_msg_id=message.message_id,
-                            pending_file_id=message.video.file_id)
+    await state.update_data(pending_file_id=message.video.file_id)
     await state.set_state(Screen.video_title)
     await message.answer("Введите название лекции (практики), например: Типы данных",
                          reply_markup=back_kb())
@@ -757,51 +567,48 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
     title = data["pending_title"]
     lecture_date = date.fromisoformat(data["pending_date"])
 
-    try:
-        sent = await bot.copy_message(
-            chat_id=STORAGE_CHANNEL_ID,
-            from_chat_id=message.chat.id,
-            message_id=data["pending_msg_id"],
-            caption=(f"{data['group_name']} | {data['subject_name']}\n"
-                     f"{kind}: {title}\n{lecture_date:%d.%m.%Y}"),
-        )
-    except TelegramAPIError:
-        logging.exception("Не удалось отправить видео в канал-хранилище")
-        await message.answer("Не удалось сохранить видео в канал. Проверьте, что бот "
-                             "добавлен в канал как администратор с правом публикации.")
-        await go_actions(message, state)
-        return
-
-    video_id = await db_save_video(
+    video_id = await queries.db_save_video(
         group_id=data["group_id"],
         subject_id=data["subject_id"],
         kind=kind,
         title=title,
         lecture_date=lecture_date,
-        channel_message_id=sent.message_id,
+        file_id=data["pending_file_id"],
         uploaded_by=message.from_user.id,
+        channel_message_id=message.message_id,
     )
 
-    await ml_process_video(video_id, data["pending_file_id"], sent.message_id)
-
-    await message.answer("Видео сохранено и передано на обработку. "
-                         "Конспект появится после завершения транскрибации.")
+    await queries.db_set_video_status(video_id, "processing")
+    await message.answer("Видео сохранено. Начинаю расшифровку.")
     await go_actions(message, state)
+    try:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "lecture"
+            await bot.download(data["pending_file_id"], destination=path)
+            async with transcription_lock:
+                chunks = await asyncio.to_thread(ml_process_video, path)
+        await queries.db_save_fragments(video_id, data["subject_id"], chunks)
+        await queries.db_set_video_status(video_id, "done")
+    except Exception:
+        logging.exception("Ошибка расшифровки видео %s", video_id)
+        await queries.db_set_video_status(video_id, "error")
+        await message.answer("Видео сохранено, но получить расшифровку не удалось.")
+        return
+    await message.answer(f"Расшифровка завершена. Фрагментов: {len(chunks)}.")
+    try:
+        notes = await ml_make_notes(chunks)
+    except Exception:
+        logging.exception("Ошибка создания конспекта для видео %s", video_id)
+        await message.answer("Расшифровка сохранена, но создать конспект не удалось.")
+        return
+    if notes:
+        await queries.db_save_note(
+            data["subject_id"], video_id, lecture_date, title, notes
+        )
+        await message.answer("Конспект готов. Он доступен в разделе «Конспекты».")
+
 
 
 @router.message(Screen.video_kind)
 async def video_kind_wrong(message: Message):
     await message.answer("Выберите тип занятия кнопками внизу.")
-
-
-async def main():
-    logging.basicConfig(level=logging.INFO)
-
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-    await dp.start_polling(bot)
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
