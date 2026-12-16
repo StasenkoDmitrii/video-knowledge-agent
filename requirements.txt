@@ -1,2 +1,7 @@
 aiogram==3.31.0
+asyncpg==0.32.0
+numpy==2.5.5
 python-dotenv==1.2.4
+imageio-ffmpeg==0.8.2
+transformers==5.27.1
+torch==2.15.0
