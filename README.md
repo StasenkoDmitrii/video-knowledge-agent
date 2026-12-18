@@ -2,7 +2,7 @@
 
 ИИ-агент базы знаний учебных материалов в формате Telegram-бота для студентов и старост. Хранит видеозаписи лекций и практик, генерирует по ним конспекты и отвечает на вопросы по содержанию.
 
-* **Telegram-бот:** [@misis_notes_bot](https://t.me)
+* **Telegram-бот:** [@misis_notes_bot](https://t.me/misis_notes_bot)
 * **Схема архитектуры:** [Открыть доску в Unidraw](https://unidraw.io/app/board/64f1e9e27b9568359453?allow_guest=true)
 ---
 
