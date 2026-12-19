@@ -15,7 +15,7 @@ async def db_connect():
         raise RuntimeError("Не задана переменная окружения DATABASE_URL")
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
 
-    seed_path = Path(__file__).resolve().parent / "sql" / "seed.sql"
+    seed_path = Path(__file__).resolve().parents[2] / "sql" / "seed.sql"
     if seed_path.exists():
         seed_sql = seed_path.read_text(encoding="utf-8").strip()
         if seed_sql:
