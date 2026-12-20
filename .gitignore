@@ -218,6 +218,11 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Временные загрузки и сессии Telethon
+downloads/
+*.session
+*.session-journal
+
 # Записи лекций и результаты обработки
 *.mp4
 *.mkv

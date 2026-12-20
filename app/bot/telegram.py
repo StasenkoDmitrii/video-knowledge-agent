@@ -3,6 +3,7 @@
 
 from app.database import queries
 from app.ml.pipeline import ml_generate_answer, ml_process_video, ml_make_notes
+from app.bot.downloader import download_video_from_message
 from app.config import BOT_TOKEN, ADMIN_ID
 import asyncio
 from datetime import date, datetime
@@ -511,13 +512,23 @@ async def video_back(message: Message, state: FSMContext):
     await go_actions(message, state)
 
 
-@router.message(Screen.video, F.video)
+@router.message(
+    Screen.video,
+    F.video | (F.document & F.document.mime_type.startswith("video/"))
+)
 async def receive_video(message: Message, state: FSMContext):
-    await state.update_data(pending_file_id=message.video.file_id)
-    await state.set_state(Screen.video_title)
-    await message.answer("Введите название лекции (практики), например: Типы данных",
-                         reply_markup=back_kb())
+    file_id = message.video.file_id if message.video else message.document.file_id
 
+    await state.update_data(
+        pending_file_id=file_id,
+        pending_chat_id=message.chat.id,
+        pending_message_id=message.message_id,
+    )
+    await state.set_state(Screen.video_title)
+    await message.answer(
+        "Введите название лекции (практики), например: Типы данных",
+        reply_markup=back_kb()
+    )
 
 @router.message(Screen.video)
 async def video_wrong_type(message: Message):
@@ -584,9 +595,13 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
     try:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "lecture"
-            await bot.download(data["pending_file_id"], destination=path)
+            saved_path = await download_video_from_message(
+                chat_id=data["pending_chat_id"],
+                message_id=data["pending_message_id"],
+                destination=path,
+            )
             async with transcription_lock:
-                chunks = await asyncio.to_thread(ml_process_video, path)
+                chunks = await asyncio.to_thread(ml_process_video, saved_path)
         await queries.db_save_fragments(video_id, data["subject_id"], chunks)
         await queries.db_set_video_status(video_id, "done")
     except Exception:
