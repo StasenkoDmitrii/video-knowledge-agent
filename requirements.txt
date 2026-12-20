@@ -7,12 +7,11 @@ numpy==2.5.5
 python-dotenv==1.2.4
 imageio-ffmpeg==0.8.2
 transformers==5.27.1
-torch==2.15.0
+torch==2.15.0 # Для обработки при помощи GPU заменить на torch==2.16.0+cu132
 llama-cpp-python==0.3.38
 Telethon==1.46.0
-cryptg==0.6.1
 FastTelethonhelper==1.0.7
-nvidia-cublas-cu12
-nvidia-cudnn-cu12
+nvidia-cublas-cu12==12.9.2.10
+nvidia-cudnn-cu12==9.29.0.40
 faster-whisper==1.2.1
-huggingface_hub==1.15.0
+huggingface_hub==2.8.0
