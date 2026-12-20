@@ -3,12 +3,22 @@ import html
 import json
 import logging
 import re
+import os
+import sys
 import subprocess
 from functools import cache
 from pathlib import Path
 
 _answer_lock = asyncio.Lock()
 
+if sys.platform == "win32":
+    venv_nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+    if venv_nvidia.exists():
+        for bin_dir in venv_nvidia.glob("*/bin"):
+            os.add_dll_directory(str(bin_dir))
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+_answer_lock = asyncio.Lock()
 
 def _device_options():
     import torch
@@ -56,8 +66,8 @@ def _answer_generator():
     from llama_cpp import Llama
 
     model_path = hf_hub_download(
-        repo_id="Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-        filename="qwen2.5-1.5b-instruct-q4_k_m.gguf",
+        repo_id="Qwen/Qwen2.5-3B-Instruct-GGUF",
+        filename="qwen2.5-3b-instruct-q4_k_m.gguf",
     )
     return Llama(
         model_path=model_path,
@@ -67,11 +77,16 @@ def _answer_generator():
     )
 
 
-def _generate(messages: list[dict], response_format: dict | None = None) -> str:
+def _generate(
+    messages: list[dict],
+    response_format: dict | None = None,
+    max_tokens: int = 384,
+) -> str:
     output = _answer_generator().create_chat_completion(
         messages=messages,
-        max_tokens=384,
-        temperature=0.0,  # аналог do_sample=False
+        max_tokens=max_tokens,
+        temperature=0.2,
+        repeat_penalty=1.1,
         response_format=response_format,
     )
     return output["choices"][0]["message"]["content"]
@@ -96,17 +111,27 @@ async def ml_make_notes(chunks: list[dict]) -> str:
     notes = []
     while transcript:
         end = len(transcript)
-        if end > 6000:
-            end = transcript.rfind(" ", 1, 6001)
+        if end > 3500:
+            end = transcript.rfind(" ", 1, 3501)
             if end < 0:
-                end = 6000
+                end = 3500
         messages = [
-            {"role": "system", "content": "Составь краткий конспект этого фрагмента лекции "
-             "на русском языке. Используй только сведения из текста."},
+            {
+                "role": "system",
+                "content": (
+                    "Ты — внимательный методист. Составь подробный структурированный конспект "
+                    "фрагмента лекции на русском языке, используя ТОЛЬКО факты из текста.\n"
+                    "Правила:\n"
+                    "1. Выдели ключевые темы списком с кратким пояснением каждой.\n"
+                    "2. Сохрани все термины, определения, алгоритмы и важные детали.\n"
+                    "3. Не пиши вводных слов вроде «В этом фрагменте рассказывается...», сразу давай суть."
+                ),
+            },
             {"role": "user", "content": transcript[:end]},
         ]
         async with _answer_lock:
-            notes.append((await asyncio.to_thread(_generate, messages)).strip())
+            part = await asyncio.to_thread(_generate, messages, None, 1024)
+            notes.append(part.strip())
         transcript = transcript[end:].lstrip()
     return "\n\n".join(notes)
 
@@ -161,10 +186,12 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
 
 @cache
 def _speech_recognizer():
-    from transformers import pipeline
+    import torch
+    from faster_whisper import WhisperModel
 
-    return pipeline("automatic-speech-recognition", model="openai/whisper-small",
-                    chunk_length_s=30, **_device_options())
+    if torch.cuda.is_available():
+        return WhisperModel("small", device="cuda", compute_type="float16")
+    return WhisperModel("small", device="cpu", compute_type="int8")
 
 
 def ml_process_video(path: Path) -> list[dict]:
@@ -180,6 +207,20 @@ def ml_process_video(path: Path) -> list[dict]:
     samples = np.frombuffer(audio.stdout, dtype="<f4").copy()
     if not samples.size:
         return []
-    result = _speech_recognizer()(samples, return_timestamps=True,
-                                  generate_kwargs={"language": "ru", "task": "transcribe"})
-    return result["chunks"]
+
+    segments, _ = _speech_recognizer().transcribe(
+        samples,
+        language="ru",
+        task="transcribe",
+        vad_filter=True,
+    )
+
+    chunks = []
+    for segment in segments:
+        text = segment.text.strip()
+        if text:
+            chunks.append({
+                "timestamp": (segment.start, segment.end),
+                "text": text,
+            })
+    return chunks
