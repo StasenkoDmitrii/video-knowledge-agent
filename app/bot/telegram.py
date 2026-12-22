@@ -6,6 +6,7 @@ from app.ml.pipeline import ml_generate_answer, ml_process_video, ml_make_notes
 from app.bot.downloader import download_video_from_message
 from app.config import BOT_TOKEN, ADMIN_ID
 import asyncio
+import asyncpg
 from datetime import date, datetime
 import logging
 import html
@@ -20,9 +21,12 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+import imageio_ffmpeg
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
+    FSInputFile,
+    InputMediaVideo,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -43,6 +47,10 @@ BTN_LECTURES = "Лекции"
 BTN_NOTES = "Конспекты"
 BTN_LECTURE = "Лекция"
 BTN_PRACTICE = "Практика"
+BTN_HEADMAN_MENU = "Управление материалами"
+BTN_DEL_VIDEO = "Удалить видео"
+BTN_STATS = "Статистика по предметам"
+BTN_ALL_NOTES = "Все конспекты группы"
 
 class Screen(StatesGroup):
     waiting_group = State()     # ввод учебной группы
@@ -59,6 +67,8 @@ class Screen(StatesGroup):
     video_kind = State()        # выбор: лекция или практика
     rules_subject = State()     # /rules: выбор предмета
     rules_text = State()        # /rules: ввод текста регламента
+    headman_menu = State()      # меню для старост
+    del_video = State()         # выбор видео для удаления
 
 def make_kb(rows: list[list[str]]) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
@@ -78,7 +88,15 @@ def actions_kb() -> ReplyKeyboardMarkup:
     return make_kb([
         [BTN_ASK, BTN_RULES],
         [BTN_LECTURES, BTN_NOTES],
-        [BTN_VIDEO],
+        [BTN_HEADMAN_MENU],
+        [BTN_BACK],
+    ])
+
+
+def headman_menu_kb() -> ReplyKeyboardMarkup:
+    return make_kb([
+        [BTN_VIDEO, BTN_DEL_VIDEO],
+        [BTN_STATS, BTN_ALL_NOTES],
         [BTN_BACK],
     ])
 
@@ -108,6 +126,11 @@ async def go_actions(message: Message, state: FSMContext):
     await message.answer(f"{data['subject_name']}\nВыберите действие:", reply_markup=actions_kb())
 
 
+async def go_headman_menu(message: Message, state: FSMContext):
+    await state.set_state(Screen.headman_menu)
+    await message.answer(f"{BTN_HEADMAN_MENU}:", reply_markup=headman_menu_kb())
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
@@ -117,7 +140,8 @@ async def cmd_start(message: Message, state: FSMContext):
     await message.answer(
         "Это ИИ-агент базы знаний для студентов.\n"
         "Помогу найти лекции, конспекты и ответить на вопросы по материалам.\n\n"
-        "Для начала введите номер вашей учебной группы(заглушка, только демо-01):",
+        "Для начала введите номер вашей учебной группы.\n"
+        "Например: БИВТ25-6-1",
         reply_markup=ReplyKeyboardRemove(),
     )
 
@@ -341,7 +365,13 @@ async def headman_request(message: Message, state: FSMContext, bot: Bot):
         await go_main_menu(message, state)
         return
 
-    request_id = await queries.db_save_headman_request(message.from_user.id, message.text)
+    try:
+        request_id = await queries.db_save_headman_request(message.from_user.id, message.text)
+    except asyncpg.UniqueViolationError:
+        await message.answer("У вас уже есть активная заявка на рассмотрении. Дождитесь решения администратора.")
+        await go_main_menu(message, state)
+        return
+
     kb = InlineKeyboardBuilder()
     kb.button(text="Одобрить", callback_data=f"admin:approve:{request_id}")
     kb.button(text="Отклонить", callback_data=f"admin:reject:{request_id}")
@@ -367,7 +397,22 @@ async def admin_decision(call: CallbackQuery, bot: Bot):
     if decision not in {"approve", "reject"}:
         await call.answer("Неизвестное действие", show_alert=True)
         return
-    user_id = await queries.db_decide_headman_request(request_id, decision == "approve")
+
+    try:
+        user_id = await queries.db_decide_headman_request(request_id, decision == "approve")
+    except asyncpg.CheckViolationError:
+        await call.answer(
+            "Нельзя одобрить: пользователь ещё не выбрал учебную группу.",
+            show_alert=True,
+        )
+        return
+    except asyncpg.UniqueViolationError:
+        await call.answer(
+            "Нельзя одобрить: в этой группе уже назначен староста.",
+            show_alert=True,
+        )
+        return
+
     if user_id is None:
         await call.answer("Заявка уже обработана или не найдена", show_alert=True)
         return
@@ -426,17 +471,62 @@ async def ask_back(message: Message, state: FSMContext):
 
 
 @router.message(Screen.asking, F.text)
-async def process_question(message: Message, state: FSMContext):
+async def process_question(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     wait = await message.answer("Ищу ответ в материалах...")
     try:
         fragments = await queries.db_search_fragments(data["group_id"], data["subject_id"], message.text)
+        where_matches = await queries.db_get_fragments_where_three_tables(data["group_id"], message.text)
     except Exception:
         logging.exception("Ошибка поиска по материалам")
         await wait.edit_text("Не удалось выполнить поиск по материалам. Попробуйте позже.")
         return
+
     answer = await ml_generate_answer(message.text, fragments)
-    await wait.edit_text(answer)
+    if where_matches:
+        exact_lines = [
+            f"• [{html.escape(r['subject_name'])}] {html.escape(r['video_title'])} ({r['timecode']})"
+            for r in where_matches[:3]
+        ]
+        answer += "\n\n<b>Точные совпадения по словам:</b>\n" + "\n".join(exact_lines)
+
+    has_answer = "недостаточно информации" not in answer.lower()
+
+    file_ids: list[str] = []
+    if has_answer:
+        for frag in fragments:
+            for loc in frag.get("locations", []):
+                fid = loc.get("file_id")
+                if fid and fid not in file_ids:
+                    file_ids.append(fid)
+    for row in where_matches:
+        fid = row.get("file_id")
+        if fid and fid not in file_ids:
+            file_ids.append(fid)
+
+    if not file_ids:
+        await wait.edit_text(answer)
+        return
+
+    await wait.delete()
+
+    if len(answer) <= 1024:
+        media = [
+            InputMediaVideo(media=fid, caption=answer if i == 0 else None)
+            for i, fid in enumerate(file_ids[:10])
+        ]
+        try:
+            await bot.send_media_group(chat_id=message.chat.id, media=media)
+            return
+        except TelegramAPIError:
+            logging.exception("Не удалось отправить медиагруппу с подписью")
+
+    await message.answer(answer)
+    media = [InputMediaVideo(media=fid) for fid in file_ids[:10]]
+    try:
+        await bot.send_media_group(chat_id=message.chat.id, media=media)
+    except TelegramAPIError:
+        logging.exception("Не удалось отправить медиагруппу")
 
 
 async def show_dates(message: Message, state: FSMContext, kind: str):
@@ -478,12 +568,19 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
         if video is None:
             await message.answer("Видео не найдено.")
             return
+        kind_labels = {
+            "lecture": "Лекция",
+            "practice": "Практика",
+            "seminar": "Семинар",
+            "other": "Другое",
+        }
+        kind_ru = kind_labels.get(video["kind"], video["kind"])
         try:
             await bot.send_video(
                 chat_id=message.chat.id,
                 video=video["file_id"],
                 parse_mode=None,
-                caption=f"{video['kind']}: {video['title']}\n{video['lecture_date']:%d.%m.%Y}",
+                caption=f"{kind_ru}: {video['title']}\n{video['lecture_date']:%d.%m.%Y}",
             )
         except TelegramAPIError:
             logging.exception("Не удалось переслать видео %s", item_id)
@@ -497,19 +594,167 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
         await message.answer_document(doc)
 
 
-@router.message(Screen.actions, F.text == BTN_VIDEO)
-async def act_video(message: Message, state: FSMContext):
+async def send_group_stats(message: Message, group_id: int, group_name: str):
+    stats = await queries.db_get_group_subjects_stats(group_id)
+    if not stats:
+        await message.answer("По вашей группе пока нет предметов.")
+        return
+
+    lines = [f"<b>Статистика группы {html.escape(group_name)}:</b>\n"]
+    for row in stats:
+        last_date = row["last_lecture_date"].strftime("%d.%m.%Y") if row["last_lecture_date"] else "нет"
+        lines.append(
+            f"• <b>{html.escape(row['subject_name'])}</b>: "
+            f"видео — {row['videos_count']}, конспектов — {row['notes_count']} "
+            f"(последнее занятие: {last_date})"
+        )
+    await message.answer("\n".join(lines))
+
+
+async def send_all_group_notes(message: Message, group_id: int):
+    notes = await queries.db_get_group_notes_subquery(group_id)
+    if not notes:
+        await message.answer("В вашей группе пока нет загруженных конспектов.")
+        return
+
+    lines = ["<b>Все конспекты группы:</b>\n"]
+    for n in notes:
+        lines.append(f"• {n['lecture_date']:%d.%m.%Y} — {html.escape(n['title'])} (id {n['id']})")
+    await message.answer("\n".join(lines))
+
+
+async def send_where_search_results(message: Message, group_id: int, term: str):
+    rows = await queries.db_get_fragments_where_three_tables(group_id, term)
+    if not rows:
+        await message.answer("Совпадений не найдено.")
+        return
+
+    lines = [f"<b>Найдено фрагментов: {len(rows)}</b>\n"]
+    for r in rows[:5]:
+        snippet = html.escape(r["fragment_text"][:150])
+        lines.append(
+            f"• [{html.escape(r['subject_name'])}] {html.escape(r['video_title'])} "
+            f"({r['timecode']}): <i>{snippet}...</i>"
+        )
+    await message.answer("\n".join(lines))
+
+
+@router.message(Screen.actions, F.text == BTN_HEADMAN_MENU)
+async def act_headman_menu(message: Message, state: FSMContext):
     if not await queries.db_user_has_upload_rights(message.from_user.id):
         await message.answer("Нет прав старосты или администратора.")
+        return
+    await go_headman_menu(message, state)
+
+
+@router.message(Screen.headman_menu, F.text == BTN_BACK)
+async def headman_menu_back(message: Message, state: FSMContext):
+    await go_actions(message, state)
+
+
+@router.message(Screen.headman_menu, F.text == BTN_VIDEO)
+async def headman_add_video(message: Message, state: FSMContext):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Нет прав старосты или администратора.")
+        await go_actions(message, state)
         return
     await state.set_state(Screen.video)
     await message.answer("Отправьте видео лекции или практики:",
                          reply_markup=back_kb())
 
 
+@router.message(Screen.headman_menu, F.text == BTN_DEL_VIDEO)
+async def headman_del_video_list(message: Message, state: FSMContext):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Нет прав старосты или администратора.")
+        await go_actions(message, state)
+        return
+    data = await state.get_data()
+    videos = await queries.db_get_dates(data["group_id"], data["subject_id"], "lectures")
+    if not videos:
+        await message.answer("По этому предмету пока нет загруженных видео.")
+        return
+    await state.update_data(del_videos_map={v["title"]: v["id"] for v in videos})
+    await state.set_state(Screen.del_video)
+    await message.answer("Выберите видео для удаления:",
+                         reply_markup=list_kb([v["title"] for v in videos]))
+
+
+@router.message(Screen.del_video, F.text == BTN_BACK)
+async def del_video_back(message: Message, state: FSMContext):
+    await go_headman_menu(message, state)
+
+
+@router.message(Screen.del_video, F.text)
+async def del_video_confirm(message: Message, state: FSMContext):
+    data = await state.get_data()
+    video_id = data["del_videos_map"].get(message.text)
+    if video_id is None:
+        await message.answer("Выберите видео с помощью кнопок внизу.")
+        return
+    deleted = await queries.db_delete_video(video_id)
+    if deleted:
+        await message.answer("Видео удалено.")
+    else:
+        await message.answer("Видео не найдено или уже удалено.")
+    await go_headman_menu(message, state)
+
+
+@router.message(Screen.headman_menu, F.text == BTN_STATS)
+async def headman_stats(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await send_group_stats(message, data["group_id"], data["group_name"])
+
+
+@router.message(Screen.headman_menu, F.text == BTN_ALL_NOTES)
+async def headman_all_notes(message: Message, state: FSMContext):
+    data = await state.get_data()
+    await send_all_group_notes(message, data["group_id"])
+
+
+@router.message(Command("stats"))
+async def cmd_stats(message: Message, state: FSMContext):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Команда доступна только старостам и администратору.")
+        return
+    data = await state.get_data()
+    if "group_id" not in data:
+        await message.answer("Сначала нажмите /start и выберите свою группу.")
+        return
+    await send_group_stats(message, data["group_id"], data["group_name"])
+
+
+@router.message(Command("all_notes"))
+async def cmd_all_notes(message: Message, state: FSMContext):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Команда доступна только старостам и администратору.")
+        return
+    data = await state.get_data()
+    if "group_id" not in data:
+        await message.answer("Сначала нажмите /start и выберите свою группу.")
+        return
+    await send_all_group_notes(message, data["group_id"])
+
+
+@router.message(Command("where_search"))
+async def cmd_where_search(message: Message, command: CommandObject, state: FSMContext):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Команда доступна только старостам и администратору.")
+        return
+    data = await state.get_data()
+    if "group_id" not in data:
+        await message.answer("Сначала нажмите /start и выберите свою группу.")
+        return
+    term = (command.args or "").strip()
+    if not term:
+        await message.answer("Использование: /where_search <слово>")
+        return
+    await send_where_search_results(message, data["group_id"], term)
+
+
 @router.message(Screen.video, F.text == BTN_BACK)
 async def video_back(message: Message, state: FSMContext):
-    await go_actions(message, state)
+    await go_headman_menu(message, state)
 
 
 @router.message(
@@ -537,7 +782,7 @@ async def video_wrong_type(message: Message):
 
 @router.message(Screen.video_title, F.text == BTN_BACK)
 async def video_title_back(message: Message, state: FSMContext):
-    await go_actions(message, state)
+    await go_headman_menu(message, state)
 
 
 @router.message(Screen.video_title, F.text)
@@ -550,7 +795,7 @@ async def video_title(message: Message, state: FSMContext):
 
 @router.message(Screen.video_date, F.text == BTN_BACK)
 async def video_date_back(message: Message, state: FSMContext):
-    await go_actions(message, state)
+    await go_headman_menu(message, state)
 
 
 @router.message(Screen.video_date, F.text)
@@ -568,13 +813,17 @@ async def video_date(message: Message, state: FSMContext):
 
 @router.message(Screen.video_kind, F.text == BTN_BACK)
 async def video_kind_back(message: Message, state: FSMContext):
-    await go_actions(message, state)
+    await go_headman_menu(message, state)
 
 
 @router.message(Screen.video_kind, F.text.in_({BTN_LECTURE, BTN_PRACTICE}))
 async def video_kind(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
-    kind = message.text
+    kind_map = {
+        BTN_LECTURE: "lecture",
+        BTN_PRACTICE: "practice",
+    }
+    kind = kind_map[message.text]
     title = data["pending_title"]
     lecture_date = date.fromisoformat(data["pending_date"])
 
@@ -591,7 +840,7 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
 
     await queries.db_set_video_status(video_id, "processing")
     await message.answer("Видео сохранено. Начинаю расшифровку.")
-    await go_actions(message, state)
+    await go_headman_menu(message, state)
     try:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "lecture"
@@ -600,6 +849,32 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
                 message_id=data["pending_message_id"],
                 destination=path,
             )
+
+            if saved_path.suffix.lower() != ".mp4":
+                mp4_path = saved_path.with_suffix(".mp4")
+                proc = await asyncio.create_subprocess_exec(
+                    imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(saved_path),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                    "-c:a", "aac", "-movflags", "+faststart", str(mp4_path),
+                )
+                await proc.communicate()
+                if proc.returncode == 0 and mp4_path.exists():
+                    reader = imageio_ffmpeg.read_frames(str(mp4_path))
+                    meta = next(reader)
+                    reader.close()
+                    width, height = meta["size"]
+
+                    sent_mp4 = await bot.send_video(
+                        chat_id=message.chat.id,
+                        video=FSInputFile(mp4_path),
+                        width=width,
+                        height=height,
+                        caption=f"Сконвертировано в MP4: {title}",
+                    )
+                    if sent_mp4.video:
+                        await queries.db_update_video_file_id(video_id, sent_mp4.video.file_id)
+                    saved_path = mp4_path
+
             async with transcription_lock:
                 chunks = await asyncio.to_thread(ml_process_video, saved_path)
         await queries.db_save_fragments(video_id, data["subject_id"], chunks)
@@ -623,7 +898,15 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
         await message.answer("Конспект готов. Он доступен в разделе «Конспекты».")
 
 
-
 @router.message(Screen.video_kind)
 async def video_kind_wrong(message: Message):
     await message.answer("Выберите тип занятия кнопками внизу.")
+
+
+@router.message()
+async def fallback_handler(message: Message, state: FSMContext):
+    data = await state.get_data()
+    if "group_id" not in data:
+        await message.answer("Для начала работы с ботом введите команду /start")
+        return
+    await message.answer("Неизвестная команда. Используйте кнопки меню или нажмите /start")
