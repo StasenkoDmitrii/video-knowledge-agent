@@ -4,6 +4,7 @@
 
 * **Telegram-бот:** [@misis_notes_bot](https://t.me/misis_notes_bot)
 * **Схема архитектуры:** [Открыть доску в Unidraw](https://unidraw.io/app/board/64f1e9e27b9568359453?allow_guest=true)
+* **ER-диаграмма базы данных:** [Изображение](https://i.ibb.co/fzxR6gd7/Untitled-1.png)
 ---
 
 ## Стек
@@ -13,7 +14,7 @@
 * **ML:**
   * `Whisper` - транскрибация аудиодорожки из видео
   * `intfloat/multilingual-e5-base` - построение эмбеддингов для семантического поиска
-  * `Qwen 2.5 (GGUF / llama-cpp-python)` - генерация ответов и конспектов
+  * `Qwen2.5-3B-Instruct (GGUF / llama-cpp-python)` - генерация ответов и конспектов
 * **Инфраструктура:** Docker, Docker-Compose
 
 ---
