@@ -42,6 +42,7 @@ from .screens import (
     go_actions,
     go_headman_menu,
     go_subjects_menu,
+    send_long,
 )
 
 
@@ -225,7 +226,7 @@ async def process_question(message: Message, state: FSMContext, bot: Bot):
     wait = await message.answer("Ищу ответ в материалах...")
     try:
         fragments = await queries.db_search_fragments(data["group_id"], data["subject_id"], message.text)
-        where_matches = await queries.db_get_fragments_where_three_tables(data["group_id"], message.text)
+        where_matches = await queries.db_search_words(data["group_id"], data["subject_id"], message.text)
     except Exception:
         logging.exception("Ошибка поиска по материалам")
         await wait.edit_text("Не удалось выполнить поиск по материалам. Попробуйте позже.")
@@ -357,7 +358,7 @@ async def send_group_stats(message: Message, group_id: int, group_name: str):
             f"видео — {row['videos_count']}, конспектов — {row['notes_count']} "
             f"(последнее занятие: {last_date})"
         )
-    await message.answer("\n".join(lines))
+    await send_long(message, lines)
 
 
 async def send_all_group_notes(message: Message, group_id: int):
@@ -369,7 +370,7 @@ async def send_all_group_notes(message: Message, group_id: int):
     lines = ["<b>Все конспекты группы:</b>\n"]
     for n in notes:
         lines.append(f"• {n['lecture_date']:%d.%m.%Y} — {html.escape(n['title'])} (id {n['id']})")
-    await message.answer("\n".join(lines))
+    await send_long(message, lines)
 
 
 async def send_where_search_results(message: Message, group_id: int, term: str):
@@ -385,7 +386,7 @@ async def send_where_search_results(message: Message, group_id: int, term: str):
             f"• [{html.escape(r['subject_name'])}] {html.escape(r['video_title'])} "
             f"({r['timecode']}): <i>{snippet}...</i>"
         )
-    await message.answer("\n".join(lines))
+    await send_long(message, lines)
 
 
 @router.message(Screen.actions, F.text == BTN_HEADMAN_MENU)
@@ -515,6 +516,7 @@ async def receive_video(message: Message, state: FSMContext):
 
     await state.update_data(
         pending_file_id=file_id,
+        pending_is_document=message.video is None,
         pending_chat_id=message.chat.id,
         pending_message_id=message.message_id,
     )
@@ -599,15 +601,19 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
                 destination=path,
             )
 
-            if saved_path.suffix.lower() != ".mp4":
-                mp4_path = saved_path.with_suffix(".mp4")
-                proc = await asyncio.create_subprocess_exec(
-                    imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(saved_path),
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
-                    "-c:a", "aac", "-movflags", "+faststart", str(mp4_path),
-                )
-                await proc.communicate()
-                if proc.returncode == 0 and mp4_path.exists():
+            is_mp4 = saved_path.suffix.lower() == ".mp4"
+            if not is_mp4 or data.get("pending_is_document"):
+                mp4_path = saved_path if is_mp4 else saved_path.with_suffix(".mp4")
+                converted = is_mp4
+                if not is_mp4:
+                    proc = await asyncio.create_subprocess_exec(
+                        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(saved_path),
+                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+                        "-c:a", "aac", "-movflags", "+faststart", str(mp4_path),
+                    )
+                    await proc.communicate()
+                    converted = proc.returncode == 0 and mp4_path.exists()
+                if converted:
                     reader = imageio_ffmpeg.read_frames(str(mp4_path))
                     meta = next(reader)
                     reader.close()
@@ -618,7 +624,7 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
                         video=FSInputFile(mp4_path),
                         width=width,
                         height=height,
-                        caption=f"Сконвертировано в MP4: {title}",
+                        caption=f"Видео в формате MP4: {html.escape(title)}",
                     )
                     if sent_mp4.video:
                         await queries.db_update_video_file_id(video_id, sent_mp4.video.file_id)

@@ -4,10 +4,16 @@ import asyncio
 import asyncpg
 from datetime import date
 import logging
+import re
 from pathlib import Path
 
 db_pool: asyncpg.Pool | None = None
 embedding_lock = asyncio.Lock()
+STOP_WORDS = {
+    "такое", "такой", "такая", "такие", "какой", "какая", "какие", "каком", "чего", "чему",
+    "когда", "зачем", "почему", "который", "которая", "которые", "этого", "этот", "если",
+    "можно", "нужно", "расскажи", "объясни", "чем", "между", "есть", "было", "будет",
+}
 
 
 async def db_connect():
@@ -17,7 +23,7 @@ async def db_connect():
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
 
     seed_path = Path(__file__).resolve().parents[2] / "sql" / "seed.sql"
-    if seed_path.exists():
+    if seed_path.exists() and not await db_pool.fetchval("SELECT EXISTS (SELECT 1 FROM groups)"):
         seed_sql = seed_path.read_text(encoding="utf-8").strip()
         if seed_sql:
             async with db_pool.acquire() as conn:
@@ -91,6 +97,17 @@ async def db_delete_group(group_id: int) -> bool:
                 group_id,
             )
             return result == "DELETE 1"
+
+
+async def db_get_user_group(user_id: int) -> dict | None:
+    row = await _pool().fetchrow(
+        """SELECT g.id, g.name
+           FROM users u
+           JOIN groups g ON g.id = u.group_id
+           WHERE u.user_id = $1""",
+        user_id,
+    )
+    return dict(row) if row else None
 
 
 async def db_register_user(user_id: int, username: str | None, full_name: str) -> None:
@@ -334,6 +351,18 @@ async def db_delete_note(note_id: int) -> bool:
     return result == "DELETE 1"
 
 
+def _unique_titles(items: list[dict]) -> list[dict]:
+    used = set()
+    for item in items:
+        title, number = item["title"], 1
+        while title in used:
+            number += 1
+            title = f"{item['title']} #{number}"
+        used.add(title)
+        item["title"] = title
+    return items
+
+
 async def db_get_dates(group_id: int, subject_id: int, kind: str) -> list[dict]:
     kind_labels = {
         "lecture": "Лекция",
@@ -350,13 +379,13 @@ async def db_get_dates(group_id: int, subject_id: int, kind: str) -> list[dict]:
                ORDER BY v.lecture_date, v.id""",
             group_id, subject_id,
         )
-        return [
+        return _unique_titles([
             {
                 "id": r["id"],
                 "title": f"{r['lecture_date']:%d.%m.%Y} - {r['title']} ({kind_labels.get(r['kind'], r['kind'])})",
             }
             for r in rows
-        ]
+        ])
 
     rows = await _pool().fetch(
         """SELECT n.id, n.title, n.lecture_date
@@ -366,10 +395,10 @@ async def db_get_dates(group_id: int, subject_id: int, kind: str) -> list[dict]:
            ORDER BY n.lecture_date, n.id""",
         group_id, subject_id,
     )
-    return [
+    return _unique_titles([
         {"id": r["id"], "title": f"{r['lecture_date']:%d.%m.%Y} - {r['title']}"}
         for r in rows
-    ]
+    ])
 
 async def db_save_fragments(video_id: int, subject_id: int, chunks: list[dict]) -> None:
     texts = [chunk.get("text", "").strip() for chunk in chunks]
@@ -463,6 +492,38 @@ async def db_get_fragments_where_three_tables(group_id: int, term: str) -> list[
            ORDER BY v.lecture_date DESC, lf.timecode ASC
            LIMIT 20""",
         group_id, term.strip(),
+    )
+    return [
+        {**dict(row), "timecode": _format_timecode(row["timecode"])}
+        for row in rows
+    ]
+
+
+def _search_words(question: str) -> list[str]:
+    words = re.findall(r"\w+", question.lower())
+    return list(dict.fromkeys(w for w in words if len(w) > 3 and w not in STOP_WORDS))
+
+
+async def db_search_words(group_id: int, subject_id: int, question: str) -> list[dict]:
+    words = _search_words(question)
+    if not words:
+        return []
+    rows = await _pool().fetch(
+        """SELECT lf.id, lf.timecode, lf.text AS fragment_text,
+                  v.id AS video_id, v.file_id, v.kind, v.lecture_date,
+                  v.title AS video_title, s.name AS subject_name
+           FROM lecture_fragments lf
+           JOIN videos v ON v.id = lf.video_id
+           JOIN subjects s ON s.id = v.subject_id
+           CROSS JOIN LATERAL (
+               SELECT count(*) AS hits
+               FROM unnest($3::text[]) AS w
+               WHERE strpos(lower(lf.text), w) > 0
+           ) m
+           WHERE s.group_id = $1 AND s.id = $2 AND m.hits > 0
+           ORDER BY m.hits DESC, v.lecture_date DESC, lf.timecode
+           LIMIT 20""",
+        group_id, subject_id, words,
     )
     return [
         {**dict(row), "timecode": _format_timecode(row["timecode"])}

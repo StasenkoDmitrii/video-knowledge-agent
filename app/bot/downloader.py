@@ -26,6 +26,7 @@ async def download_video_from_message(chat_id: int, message_id: int, destination
         download_folder=str(dest_path.parent) + "/"
     )
     downloaded_path = Path(downloaded_str)
+    dest_path = dest_path.with_suffix(downloaded_path.suffix.lower())
 
     if downloaded_path.resolve() != dest_path.resolve():
         shutil.move(str(downloaded_path), str(dest_path))

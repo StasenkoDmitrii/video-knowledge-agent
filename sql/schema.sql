@@ -30,12 +30,13 @@ CREATE TABLE videos (
     kind varchar(20) NOT NULL CHECK (kind IN ('lecture', 'practice', 'seminar', 'other')),
     title varchar(200) NOT NULL,
     lecture_date date NOT NULL,
-    channel_message_id bigint NOT NULL UNIQUE,
+    channel_message_id bigint NOT NULL,
     file_id text NOT NULL,
     uploaded_by bigint REFERENCES users (user_id) ON DELETE SET NULL,
     processing_status varchar(20) NOT NULL DEFAULT 'pending' CHECK (processing_status IN ('pending', 'processing', 'done', 'error')),
     created_at timestamptz NOT NULL DEFAULT now(),
-    UNIQUE (id, subject_id)
+    UNIQUE (id, subject_id),
+    UNIQUE (uploaded_by, channel_message_id)
 );
 
 CREATE TABLE rules (

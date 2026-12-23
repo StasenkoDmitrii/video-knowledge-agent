@@ -20,8 +20,21 @@ from .screens import (
     back_kb,
     list_kb,
     go_main_menu,
+    send_long,
     go_subjects,
 )
+
+
+@router.message.outer_middleware()
+async def restore_group(handler, message: Message, data: dict):
+    state = data["state"]
+    if message.from_user and await state.get_state() is None:
+        group = await queries.db_get_user_group(message.from_user.id)
+        if group:
+            await state.update_data(group_id=group["id"], group_name=group["name"])
+            await state.set_state(Screen.main_menu)
+            data["raw_state"] = Screen.main_menu.state
+    return await handler(message, data)
 
 
 @router.message(CommandStart())
@@ -184,14 +197,15 @@ async def process_group(message: Message, state: FSMContext):
 @router.message(Screen.main_menu, F.text == BTN_FAQ)
 async def menu_faq(message: Message, state: FSMContext):
     faq = await queries.db_get_faq()
-    text = "<b>Ответы на вопросы</b>\n\n" + "\n\n".join(
+    blocks = ["<b>Ответы на вопросы</b>"]
+    blocks += [
         f"<b>{i}. {html.escape(item['q'])}</b>\n{html.escape(item['a'])}"
         for i, item in enumerate(faq, 1)
-    )
-    text += ("\n\nНе нашли ответ? Напишите свой вопрос следующим сообщением, "
-             "он уйдёт администратору.")
+    ]
+    blocks.append("Не нашли ответ? Напишите свой вопрос следующим сообщением, "
+                  "он уйдёт администратору.")
     await state.set_state(Screen.faq)
-    await message.answer(text, reply_markup=back_kb())
+    await send_long(message, blocks, separator="\n\n", reply_markup=back_kb())
 
 
 @router.message(Screen.main_menu, F.text == BTN_SUBJECTS)
@@ -269,13 +283,20 @@ async def headman_request(message: Message, state: FSMContext, bot: Bot):
     kb.button(text="Одобрить", callback_data=f"admin:approve:{request_id}")
     kb.button(text="Отклонить", callback_data=f"admin:reject:{request_id}")
     kb.adjust(2)
-    await bot.send_message(
-        ADMIN_ID,
-        f"Заявка на права старосты №{request_id}\n"
-        f"От: @{message.from_user.username or 'без username'} (id {message.from_user.id})\n"
-        f"Данные: {message.text}",
-        reply_markup=kb.as_markup(),
-    )
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"Заявка на права старосты №{request_id}\n"
+            f"От: @{message.from_user.username or 'без username'} (id {message.from_user.id})\n"
+            f"Данные: {html.escape(message.text)}",
+            reply_markup=kb.as_markup(),
+        )
+    except TelegramAPIError:
+        logging.exception("Не удалось отправить заявку администратору")
+        await queries.db_delete_headman_request(request_id)
+        await message.answer("Не удалось отправить заявку. Попробуйте позже.")
+        await go_main_menu(message, state)
+        return
     await message.answer("Заявка отправлена на модерацию администратору бота.")
     await go_main_menu(message, state)
 
@@ -311,8 +332,8 @@ async def admin_decision(call: CallbackQuery, bot: Bot):
         return
     if decision == "approve":
         await bot.send_message(user_id, "Ваша заявка одобрена: вам выданы права старосты.")
-        await call.message.edit_text(call.message.text + "\n\nОдобрено")
+        await call.message.edit_text(html.escape(call.message.text) + "\n\nОдобрено")
     else:
         await bot.send_message(user_id, "Ваша заявка на права старосты отклонена.")
-        await call.message.edit_text(call.message.text + "\n\nОтклонено")
+        await call.message.edit_text(html.escape(call.message.text) + "\n\nОтклонено")
     await call.answer()

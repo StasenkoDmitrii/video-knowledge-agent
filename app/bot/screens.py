@@ -121,3 +121,15 @@ async def go_headman_menu(message: Message, state: FSMContext):
 async def go_subjects_menu(message: Message, state: FSMContext):
     await state.set_state(Screen.subjects_menu)
     await message.answer(f"{BTN_MANAGE_SUBJECTS}:", reply_markup=subjects_menu_kb())
+
+
+async def send_long(message: Message, blocks: list[str], separator: str = "\n", reply_markup=None):
+    parts = [""]
+    for block in blocks:
+        joined = parts[-1] + separator + block if parts[-1] else block
+        if len(joined) <= 4096:
+            parts[-1] = joined
+        else:
+            parts.append(block)
+    for i, part in enumerate(parts, 1):
+        await message.answer(part, reply_markup=reply_markup if i == len(parts) else None)
