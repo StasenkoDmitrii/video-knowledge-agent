@@ -1,17 +1,53 @@
-# video-knowledge-agent
-Стартовая команда бота — /start. Тестовая группа — ДЕМО-01.
-Задайте BOT_TOKEN и ADMIN_ID в переменных окружения. Схема проекта находится в SCHEME.md.
+# Video Knowledge Agent
 
-## Локальные модели
+ИИ-агент базы знаний учебных материалов в формате Telegram-бота для студентов и старост. Хранит видеозаписи лекций и практик, генерирует по ним конспекты и отвечает на вопросы по содержанию.
 
-Установите зависимости в виртуальном окружении:
+* **Telegram-бот:** [@misis_notes_bot](https://t.me/misis_notes_bot)
+* **Схема архитектуры:** [Открыть доску в Unidraw](https://unidraw.io/app/board/64f1e9e27b9568359453?allow_guest=true)
+* **ER-диаграмма базы данных:** [Изображение](https://i.ibb.co/fzxR6gd7/Untitled-1.png)
+---
 
-```shell
-python -m pip install -r requirements.txt
+## Стек
+
+* **Бот:** Python 3.13.14, `aiogram 3`
+* **База данных:** PostgreSQL 16, `pgvector`, `asyncpg`
+* **ML:**
+  * `Whisper` - транскрибация аудиодорожки из видео
+  * `intfloat/multilingual-e5-base` - построение эмбеддингов для семантического поиска
+  * `Qwen2.5-3B-Instruct (GGUF / llama-cpp-python)` - генерация ответов и конспектов
+* **Инфраструктура:** Docker, Docker-Compose
+
+---
+
+## Запуск
+
+### 1. Клонирование репозитория
+```bash
+git clone https://github.com/StasenkoDmitrii/video-knowledge-agent
+cd video-knowledge-agent
 ```
 
-При первой расшифровке Transformers скачивает [Whisper Small](https://huggingface.co/openai/whisper-small), а при первом вопросе с найденными фрагментами — [Qwen2.5 1.5B Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct). Для первоначальной загрузки нужен доступ к Hugging Face и несколько гигабайт свободного места. Затем обе модели используют локальный кеш и выполняются в процессе бота. Если PyTorch обнаружит GPU через torch.cuda.is_available(), модели используют GPU и FP16. В остальных случаях используется CPU. FFmpeg для чтения видео поставляется с пакетом imageio-ffmpeg.
+### 2. Настройка переменных окружения
+Скопируйте шаблон `.env.example` в `.env` и заполните своими данными:
+```bash
+cp .env.example .env
+```
+Необходимые переменные:
+* `BOT_TOKEN` - токен бота
+* `ADMIN_ID` - ваш Telegram ID
+* `DATABASE_URL` - адрес подключения к PostgreSQL
 
-Исходные видео остаются в Telegram. Бот сохраняет метаданные лекций, file_id, расшифровки с таймкодами, конспекты, пользователей и их роли, регламенты и вопросы в UTF-8 файле `data/database.json`. Файл создаётся при запуске и обновляется после изменений.
+### 3. Запуск базы данных
+Поднимите контейнер с PostgreSQL и pgvector через Docker Compose:
+```bash
+docker compose up -d
+```
 
-При первой индексации или поиске Transformers скачивает [Multilingual E5 Base](https://huggingface.co/intfloat/multilingual-e5-base). Бот сохраняет вектор каждого сегмента Whisper в поле `embedding` того же файла. Для ранее сохранённых сегментов векторы вычисляются при первом поиске по их группе и предмету. Бот сравнивает вектор вопроса с сохранёнными векторами и передаёт Qwen до пяти ближайших сегментов.
+### 4. Установка зависимостей и запуск бота
+Создайте виртуальное окружение, установите библиотеки и запустите `main.py`:
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python main.py
+```

@@ -153,7 +153,6 @@ activemq-data/
 .env
 .envrc
 .venv
-env/
 venv/
 ENV/
 env.bak/
@@ -219,6 +218,11 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Временные загрузки и сессии Telethon
+downloads/
+*.session
+*.session-journal
+
 # Записи лекций и результаты обработки
 *.mp4
 *.mkv
@@ -228,4 +232,6 @@ __marimo__/
 *.wav
 *.m4a
 data/
-.idea/
+
+*.idea
+*.idea/

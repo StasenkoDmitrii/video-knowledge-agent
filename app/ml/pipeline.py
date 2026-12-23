@@ -3,12 +3,22 @@ import html
 import json
 import logging
 import re
+import os
+import sys
 import subprocess
 from functools import cache
 from pathlib import Path
 
 _answer_lock = asyncio.Lock()
 
+if sys.platform == "win32":
+    venv_nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
+    if venv_nvidia.exists():
+        for bin_dir in venv_nvidia.glob("*/bin"):
+            os.add_dll_directory(str(bin_dir))
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
+
+_answer_lock = asyncio.Lock()
 
 def _device_options():
     import torch
@@ -51,15 +61,35 @@ def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[flo
 
 @cache
 def _answer_generator():
-    from transformers import pipeline
+    import torch
+    from huggingface_hub import hf_hub_download
+    from llama_cpp import Llama
 
-    return pipeline("text-generation", model="Qwen/Qwen2.5-1.5B-Instruct", **_device_options())
+    model_path = hf_hub_download(
+        repo_id="Qwen/Qwen2.5-3B-Instruct-GGUF",
+        filename="qwen2.5-3b-instruct-q4_k_m.gguf",
+    )
+    return Llama(
+        model_path=model_path,
+        n_ctx=4096,  # хватит с запасом под 6000 символов текста + системный промпт
+        n_gpu_layers=-1 if torch.cuda.is_available() else 0,
+        verbose=False,
+    )
 
 
-def _generate(messages: list[dict]) -> str:
-    output = _answer_generator()(messages, max_new_tokens=384, do_sample=False,
-                                 return_full_text=False)
-    return output[0]["generated_text"]
+def _generate(
+    messages: list[dict],
+    response_format: dict | None = None,
+    max_tokens: int = 384,
+) -> str:
+    output = _answer_generator().create_chat_completion(
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=0.2,
+        repeat_penalty=1.1,
+        response_format=response_format,
+    )
+    return output["choices"][0]["message"]["content"]
 
 
 def _parse_lecture_answer(response: str) -> tuple[str, list] | None:
@@ -81,17 +111,27 @@ async def ml_make_notes(chunks: list[dict]) -> str:
     notes = []
     while transcript:
         end = len(transcript)
-        if end > 6000:
-            end = transcript.rfind(" ", 1, 6001)
+        if end > 3500:
+            end = transcript.rfind(" ", 1, 3501)
             if end < 0:
-                end = 6000
+                end = 3500
         messages = [
-            {"role": "system", "content": "Составь краткий конспект этого фрагмента лекции "
-             "на русском языке. Используй только сведения из текста."},
+            {
+                "role": "system",
+                "content": (
+                    "Ты — внимательный методист. Составь подробный структурированный конспект "
+                    "фрагмента лекции на русском языке, используя ТОЛЬКО факты из текста.\n"
+                    "Правила:\n"
+                    "1. Выдели ключевые темы списком с кратким пояснением каждой.\n"
+                    "2. Сохрани все термины, определения, алгоритмы и важные детали.\n"
+                    "3. Не пиши вводных слов вроде «В этом фрагменте рассказывается...», сразу давай суть."
+                ),
+            },
             {"role": "user", "content": transcript[:end]},
         ]
         async with _answer_lock:
-            notes.append((await asyncio.to_thread(_generate, messages)).strip())
+            part = await asyncio.to_thread(_generate, messages, None, 1024)
+            notes.append(part.strip())
         transcript = transcript[end:].lstrip()
     return "\n\n".join(notes)
 
@@ -117,14 +157,10 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
     ]
     try:
         async with _answer_lock:
-            response = await asyncio.to_thread(_generate, messages)
+            response = await asyncio.to_thread(
+                _generate, messages, response_format={"type": "json_object"}
+            )
             result = _parse_lecture_answer(response)
-            if result is None:
-                # Последнее сообщение assistant становится началом ответа в chat pipeline.
-                prefix = '{"answer":"'
-                retry = messages + [{"role": "assistant", "content": prefix}]
-                continuation = await asyncio.to_thread(_generate, retry)
-                result = _parse_lecture_answer(prefix + continuation)
     except Exception:
         logging.exception("Ошибка генерации ответа по лекциям")
         return "Не удалось получить ответ от модели. Попробуйте позже."
@@ -150,10 +186,12 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
 
 @cache
 def _speech_recognizer():
-    from transformers import pipeline
+    import torch
+    from faster_whisper import WhisperModel
 
-    return pipeline("automatic-speech-recognition", model="openai/whisper-small",
-                    chunk_length_s=30, **_device_options())
+    if torch.cuda.is_available():
+        return WhisperModel("small", device="cuda", compute_type="float16")
+    return WhisperModel("small", device="cpu", compute_type="int8")
 
 
 def ml_process_video(path: Path) -> list[dict]:
@@ -169,6 +207,20 @@ def ml_process_video(path: Path) -> list[dict]:
     samples = np.frombuffer(audio.stdout, dtype="<f4").copy()
     if not samples.size:
         return []
-    result = _speech_recognizer()(samples, return_timestamps=True,
-                                  generate_kwargs={"language": "ru", "task": "transcribe"})
-    return result["chunks"]
+
+    segments, _ = _speech_recognizer().transcribe(
+        samples,
+        language="ru",
+        task="transcribe",
+        vad_filter=True,
+    )
+
+    chunks = []
+    for segment in segments:
+        text = segment.text.strip()
+        if text:
+            chunks.append({
+                "timestamp": (segment.start, segment.end),
+                "text": text,
+            })
+    return chunks
