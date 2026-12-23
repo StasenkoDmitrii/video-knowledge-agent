@@ -23,6 +23,10 @@ BTN_HEADMAN_MENU = "Управление материалами"
 BTN_DEL_VIDEO = "Удалить видео"
 BTN_STATS = "Статистика по предметам"
 BTN_ALL_NOTES = "Все конспекты группы"
+BTN_MANAGE_SUBJECTS = "Управление предметами"
+BTN_ADD_SUBJECT = "Добавить предмет"
+BTN_DEL_SUBJECT = "Удалить предмет"
+BTN_CONFIRM_DEL = "Да, удалить"
 
 
 class Screen(StatesGroup):
@@ -42,6 +46,10 @@ class Screen(StatesGroup):
     rules_text = State()        # /rules: ввод текста регламента
     headman_menu = State()      # меню для старост
     del_video = State()         # выбор видео для удаления
+    subjects_menu = State()
+    subject_add = State()
+    subject_del = State()
+    subject_del_confirm = State()
 
 
 def make_kb(rows: list[list[str]]) -> ReplyKeyboardMarkup:
@@ -71,8 +79,13 @@ def headman_menu_kb() -> ReplyKeyboardMarkup:
     return make_kb([
         [BTN_VIDEO, BTN_DEL_VIDEO],
         [BTN_STATS, BTN_ALL_NOTES],
+        [BTN_MANAGE_SUBJECTS],
         [BTN_BACK],
     ])
+
+
+def subjects_menu_kb() -> ReplyKeyboardMarkup:
+    return make_kb([[BTN_ADD_SUBJECT, BTN_DEL_SUBJECT], [BTN_BACK]])
 
 
 def list_kb(titles: list[str], per_row: int = 1) -> ReplyKeyboardMarkup:
@@ -103,3 +116,8 @@ async def go_actions(message: Message, state: FSMContext):
 async def go_headman_menu(message: Message, state: FSMContext):
     await state.set_state(Screen.headman_menu)
     await message.answer(f"{BTN_HEADMAN_MENU}:", reply_markup=headman_menu_kb())
+
+
+async def go_subjects_menu(message: Message, state: FSMContext):
+    await state.set_state(Screen.subjects_menu)
+    await message.answer(f"{BTN_MANAGE_SUBJECTS}:", reply_markup=subjects_menu_kb())

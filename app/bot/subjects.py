@@ -1,4 +1,5 @@
 import asyncio
+import asyncpg
 import logging
 import html
 import imageio_ffmpeg
@@ -28,6 +29,10 @@ from .screens import (
     BTN_DEL_VIDEO,
     BTN_STATS,
     BTN_ALL_NOTES,
+    BTN_MANAGE_SUBJECTS,
+    BTN_ADD_SUBJECT,
+    BTN_DEL_SUBJECT,
+    BTN_CONFIRM_DEL,
     Screen,
     make_kb,
     back_kb,
@@ -36,10 +41,137 @@ from .screens import (
     go_subjects,
     go_actions,
     go_headman_menu,
+    go_subjects_menu,
 )
 
 
 transcription_lock = asyncio.Lock()
+
+
+async def can_manage_subjects(message: Message, state: FSMContext) -> bool:
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Нет прав старосты или администратора.")
+        await go_main_menu(message, state)
+        return False
+    return True
+
+
+@router.message(Command("subjects"))
+async def cmd_subjects(message: Message, state: FSMContext):
+    if not await queries.db_user_has_upload_rights(message.from_user.id):
+        await message.answer("Команда доступна только старостам и администратору.")
+        return
+    data = await state.get_data()
+    if "group_id" not in data:
+        await message.answer("Сначала нажмите /start и выберите свою группу.")
+        return
+    await go_subjects_menu(message, state)
+
+
+@router.message(Screen.headman_menu, F.text == BTN_MANAGE_SUBJECTS)
+async def headman_manage_subjects(message: Message, state: FSMContext):
+    if await can_manage_subjects(message, state):
+        await go_subjects_menu(message, state)
+
+
+@router.message(Screen.subjects_menu, F.text == BTN_BACK)
+async def subjects_menu_back(message: Message, state: FSMContext):
+    await go_subjects(message, state)
+
+
+@router.message(Screen.subjects_menu, F.text == BTN_ADD_SUBJECT)
+async def subject_add_start(message: Message, state: FSMContext):
+    if not await can_manage_subjects(message, state):
+        return
+    await state.set_state(Screen.subject_add)
+    await message.answer("Введите название предмета:", reply_markup=back_kb())
+
+
+@router.message(Screen.subject_add, F.text == BTN_BACK)
+async def subject_add_back(message: Message, state: FSMContext):
+    await go_subjects_menu(message, state)
+
+
+@router.message(Screen.subject_add, F.text)
+async def subject_add(message: Message, state: FSMContext):
+    if not await can_manage_subjects(message, state):
+        return
+    data = await state.get_data()
+    name = message.text.strip()
+    if not name or len(name) > 200 or name.startswith("/"):
+        await message.answer("Название должно быть не длиннее 200 символов и не начинаться с «/».")
+        return
+    subjects = await queries.db_get_subjects(data["group_id"])
+    if any(s["name"].lower() == name.lower() for s in subjects):
+        await message.answer("Такой предмет уже есть. Введите другое название.")
+        return
+    try:
+        await queries.db_create_subject(data["group_id"], name)
+    except asyncpg.UniqueViolationError:
+        await message.answer("Такой предмет уже есть. Введите другое название.")
+        return
+    await message.answer(f"Предмет «{html.escape(name)}» добавлен.")
+    await go_subjects_menu(message, state)
+
+
+@router.message(Screen.subjects_menu, F.text == BTN_DEL_SUBJECT)
+async def subject_del_list(message: Message, state: FSMContext):
+    if not await can_manage_subjects(message, state):
+        return
+    data = await state.get_data()
+    subjects = await queries.db_get_subjects(data["group_id"])
+    if not subjects:
+        await message.answer("В вашей группе пока нет предметов.")
+        return
+    await state.update_data(del_subjects_map={s["name"]: s["id"] for s in subjects})
+    await state.set_state(Screen.subject_del)
+    await message.answer("Выберите предмет для удаления:",
+                         reply_markup=list_kb([s["name"] for s in subjects], per_row=2))
+
+
+@router.message(Screen.subject_del, F.text == BTN_BACK)
+async def subject_del_back(message: Message, state: FSMContext):
+    await go_subjects_menu(message, state)
+
+
+@router.message(Screen.subject_del, F.text)
+async def subject_del_choose(message: Message, state: FSMContext):
+    data = await state.get_data()
+    subject_id = data["del_subjects_map"].get(message.text)
+    if subject_id is None:
+        await message.answer("Выберите предмет с помощью кнопок внизу.")
+        return
+    await state.update_data(del_subject_id=subject_id, del_subject_name=message.text)
+    await state.set_state(Screen.subject_del_confirm)
+    await message.answer(
+        f"Удалить предмет «{html.escape(message.text)}»? Вместе с ним безвозвратно удалятся "
+        "все его видео, конспекты, расшифровки и регламент.",
+        reply_markup=make_kb([[BTN_CONFIRM_DEL], [BTN_BACK]]),
+    )
+
+
+@router.message(Screen.subject_del_confirm, F.text == BTN_BACK)
+async def subject_del_confirm_back(message: Message, state: FSMContext):
+    await go_subjects_menu(message, state)
+
+
+@router.message(Screen.subject_del_confirm, F.text == BTN_CONFIRM_DEL)
+async def subject_del_confirm(message: Message, state: FSMContext):
+    if not await can_manage_subjects(message, state):
+        return
+    data = await state.get_data()
+    subject = await queries.db_get_subject(data["del_subject_id"])
+    if (subject and subject["group_id"] == data["group_id"]
+            and await queries.db_delete_subject(subject["id"])):
+        await message.answer(f"Предмет «{html.escape(data['del_subject_name'])}» удалён.")
+    else:
+        await message.answer("Предмет не найден или уже удалён.")
+    await go_subjects_menu(message, state)
+
+
+@router.message(Screen.subject_del_confirm)
+async def subject_del_confirm_wrong(message: Message):
+    await message.answer("Подтвердите удаление или нажмите «Назад».")
 
 
 @router.message(Screen.subjects, F.text == BTN_BACK)
