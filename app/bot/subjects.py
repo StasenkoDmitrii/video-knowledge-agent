@@ -631,7 +631,7 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
                     saved_path = mp4_path
 
             async with transcription_lock:
-                chunks = await asyncio.to_thread(ml_process_video, saved_path)
+                chunks = await ml_process_video(saved_path)
         await queries.db_save_fragments(video_id, data["subject_id"], chunks)
         await queries.db_set_video_status(video_id, "done")
     except Exception:
