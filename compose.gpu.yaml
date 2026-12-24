@@ -1,8 +1,0 @@
-services:
-  ml:
-    build:
-      args:
-        DEVICE: cuda
-    gpus: all
-    environment:
-      REQUIRE_CUDA: "1"

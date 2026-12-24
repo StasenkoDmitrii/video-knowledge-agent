@@ -56,11 +56,12 @@ SELECT 'CREATE DATABASE vka OWNER vka' WHERE NOT EXISTS (SELECT FROM pg_database
 SQL
 db -d vka -c 'CREATE EXTENSION IF NOT EXISTS vector'
 if [[ $(db -d vka -Atc "SELECT to_regclass('public.videos') IS NULL") == t ]]; then
-    { echo 'SET ROLE vka;'; cat sql/schema.sql; } | db -d vka
+    { echo 'SET ROLE vka;'; cat database/schema.sql; } | db -d vka
 fi
+{ echo 'SET ROLE vka;'; cat database/seed.sql; } | db -d vka
 
 install -m 644 server.conf "$config"
-tar --exclude=__pycache__ -cf - app main.py requirements.txt sql ml_service run_service.sh | (
+tar --exclude=__pycache__ -cf - app ml_service run_service.sh | (
     cd "$base/runtime"
     runuser -u vka -- tar -xf -
 )
@@ -70,8 +71,8 @@ export ML_API_KEY=install
 bash ml_service/start_gpu.sh --install
 export PATH="$PWD/.venv-bootstrap/bin:$PATH"
 test -x .venv-bot/bin/python || uv venv --python 3.13 .venv-bot
-uv pip install --python .venv-bot/bin/python -r requirements.txt
-.venv-bot/bin/python -c 'import main'
+uv pip install --python .venv-bot/bin/python -r app/requirements.txt
+.venv-bot/bin/python -c 'import app.main'
 SETUP
 if curl -fs --max-time 2 http://127.0.0.1:8000/health >/dev/null; then
     echo "Another ML service is running on port 8000"

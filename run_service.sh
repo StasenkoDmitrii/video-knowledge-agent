@@ -10,7 +10,7 @@ case "$1" in
         until curl -fs --max-time 3 http://127.0.0.1:8000/health >/dev/null && pg_isready -q -d vka; do
             sleep 3
         done
-        exec .venv-bot/bin/python main.py
+        exec .venv-bot/bin/python -m app.main
         ;;
     *) exit 2 ;;
 esac

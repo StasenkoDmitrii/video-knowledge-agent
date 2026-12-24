@@ -52,16 +52,42 @@ tmux new -s ml 'bash ml_service/start_gpu.sh'
 ssh -N -o ExitOnForwardFailure=yes -L 8000:127.0.0.1:8000 -p PORT root@HOST
 ```
 
-Проверьте `http://127.0.0.1:8000/health`. На ПК скопируйте .env.example в .env, заполните данные Telegram, ML_API_KEY и задайте `ML_API_URL=http://127.0.0.1:8000`. Запустите БД через `docker compose up -d database`, установите зависимости из requirements.txt и запустите main.py на ПК.
+Проверьте `http://127.0.0.1:8000/health`. На ПК скопируйте .env.example в .env, заполните данные Telegram, ML_API_KEY и задайте `ML_API_URL=http://127.0.0.1:8000`. Запустите БД через `docker compose up -d database`, установите зависимости из `app/requirements.txt` и выполните `python -m app.main` из корня проекта.
 
 ### Docker Compose
 
-Для запуска всего проекта локально заполните .env по примеру .env.example и оставьте ML_API_URL пустым. Выполните `docker compose up -d --build`.
+Скопируйте `.env.example` в `.env` в корне проекта. Заполните данные Telegram и ML_API_KEY. Если работают другие копии бота с тем же токеном, остановите их.
 
-На отдельном сервере достаточно задать ML_API_KEY в .env. Для NVIDIA нужны Docker Compose 2.30+, драйвер и NVIDIA Container Toolkit.
+Запускайте из корня проекта с Python 3.10+ и Docker Compose 2.30+.
 
 ```sh
-docker compose -f docker-compose.yaml -f compose.gpu.yaml up -d --build ml
+python start.py
 ```
 
-Для CPU выполните `docker compose up -d --build ml`. Модели сохраняются в томе models. API доступен через тот же SSH-туннель. Для запуска бота в контейнере с удалённым API задайте доступный из контейнера защищённый HTTPS-адрес в ML_API_URL и выполните `docker compose up -d --build bot`.
+Подробности запуска сохраняются в `logs/startup.log`, предыдущего запуска — в `logs/startup.previous.log`. Журналы работающих контейнеров доступны через `docker compose logs --tail 50`.
+
+Скрипт проверяет доступность NVIDIA в Docker, затем выполнение операции PyTorch на CUDA и видимость устройства для CTranslate2. При недоступности GPU выбирается CPU. Для NVIDIA нужен настроенный контейнерный runtime. При изменении оборудования повторите запуск. Команда `docker compose up -d --build --wait` запускает CPU-вариант без автопроверки.
+
+Контейнер `bot` собирается из `app/`, подключается к PostgreSQL по адресу `database:5432` и к ML по `http://ml:8000`. Контейнер `ml` собирается из `ml_service/`. Контейнер `database` собирается из `database/`. PostgreSQL применяет schema.sql и seed.sql только к новому тому. Для обновления справочников существующей базы выполните `docker compose exec database psql -U db_main -d postgres -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/02-seed.sql` после пересборки и запуска контейнера. Данные PostgreSQL сохраняются в томе `pgdata`, кеш моделей — в `models`. Модели загружаются при первом обращении.
+
+```sh
+docker compose ps
+docker compose logs -f bot ml
+docker compose down
+```
+
+#### Раздельный запуск
+
+| Что запустить | Команда |
+|---|---|
+| Только PostgreSQL | `docker compose up -d --build --wait database` |
+| Бот с PostgreSQL | `docker compose up -d --build --wait bot` |
+| Только бот с уже доступной БД | `docker compose up -d --build --no-deps bot` |
+| Только ML на CPU | `docker compose up -d --build --wait ml` |
+| Только ML с автовыбором GPU или CPU | `python start.py --ml-only` |
+
+Для общей установки оставьте ML_DOCKER_URL и DATABASE_DOCKER_URL пустыми. ML_API_URL и DATABASE_URL из .env используются при запуске бота вне Docker.
+
+Если ML размещён отдельно, на сервере моделей достаточно задать ML_API_KEY. По умолчанию порт 8000 опубликован только на 127.0.0.1 сервера. Настройте HTTPS-прокси на сервере или доступ через частную сеть с ML_BIND_ADDRESS, равным адресу VPN-интерфейса. В .env бота задайте тот же ML_API_KEY и доступный из контейнера ML_DOCKER_URL без суффикса /docs.
+
+Для отдельной PostgreSQL укажите DATABASE_DOCKER_URL в .env бота и используйте --no-deps. Внешняя БД должна содержать pgvector и таблицы из database/schema.sql и начальные данные из database/seed.sql. Внутри контейнера 127.0.0.1 указывает на сам контейнер.

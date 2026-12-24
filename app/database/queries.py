@@ -4,7 +4,6 @@ import asyncio
 import asyncpg
 from datetime import date
 import logging
-from pathlib import Path
 
 db_pool: asyncpg.Pool | None = None
 embedding_lock = asyncio.Lock()
@@ -17,13 +16,6 @@ async def db_connect():
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
 
     await db_pool.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS is_document boolean")
-
-    seed_path = Path(__file__).resolve().parents[2] / "sql" / "seed.sql"
-    if seed_path.exists():
-        seed_sql = seed_path.read_text(encoding="utf-8").strip()
-        if seed_sql:
-            async with db_pool.acquire() as conn:
-                await conn.execute(seed_sql)
 
 
 async def db_close():

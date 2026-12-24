@@ -1,0 +1,8 @@
+*
+!requirements.txt
+!*.py
+!bot/
+!bot/*.py
+!database/
+!database/*.py
+**/__pycache__/
