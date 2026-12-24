@@ -1,5 +1,5 @@
 from app.config import ADMIN_ID, DATABASE_URL
-from app.ml_client import ml_embed_texts
+from app.ml import ml_embed_texts
 import asyncio
 import asyncpg
 from datetime import date

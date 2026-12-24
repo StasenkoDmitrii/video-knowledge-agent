@@ -1,8 +1,6 @@
 from pathlib import Path
 from telethon import TelegramClient
 from app.config import BOT_TOKEN, API_ID, API_HASH
-from FastTelethonhelper import fast_download
-import shutil
 
 tg_client = TelegramClient("bot_downloader", int(API_ID), API_HASH)
 
@@ -20,14 +18,7 @@ async def download_video_from_message(chat_id: int, message_id: int, destination
     dest_path = Path(destination)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
 
-    downloaded_str = await fast_download(
-        client=tg_client,
-        msg=msg,
-        download_folder=str(dest_path.parent) + "/"
-    )
-    downloaded_path = Path(downloaded_str)
-
-    if downloaded_path.resolve() != dest_path.resolve():
-        shutil.move(str(downloaded_path), str(dest_path))
-
-    return dest_path
+    downloaded = await tg_client.download_media(msg, file=str(dest_path))
+    if not downloaded:
+        raise RuntimeError("Telegram download failed")
+    return Path(downloaded)

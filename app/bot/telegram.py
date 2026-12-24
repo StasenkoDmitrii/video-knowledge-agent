@@ -2,7 +2,7 @@
 #ADMIN_ID
 
 from app.database import queries
-from app.ml_client import ml_generate_answer, ml_process_video, ml_make_notes
+from app.ml import ml_generate_answer, ml_process_video, ml_make_notes
 from app.bot.downloader import download_video_from_message
 from app.config import BOT_TOKEN, ADMIN_ID
 import asyncio

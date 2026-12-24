@@ -4,25 +4,14 @@ import html
 import json
 import logging
 import re
-import os
-import sys
 from functools import cache
 from pathlib import Path
-
-if sys.platform == "win32":
-    venv_nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
-    if venv_nvidia.exists():
-        for bin_dir in venv_nvidia.glob("*/bin"):
-            os.add_dll_directory(str(bin_dir))
-            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
 
 _answer_lock = asyncio.Lock()
 
 def _device_options():
     import torch
 
-    if torch.cuda.is_available():
-        return {"device": 0, "dtype": torch.float16}
     return {"device": "cpu", "dtype": torch.float32}
 
 
@@ -33,12 +22,12 @@ def _embedding_model():
     model_id = "intfloat/multilingual-e5-base"
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     options = _device_options()
-    device = "cuda:0" if options["device"] == 0 else "cpu"
+    device = options["device"]
     model = AutoModel.from_pretrained(model_id, dtype=options["dtype"]).to(device).eval()
     return tokenizer, model
 
 
-def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+def _embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
     import torch
 
     tokenizer, model = _embedding_model()
@@ -61,14 +50,14 @@ def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[flo
 def _answer_generator():
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    model_id = "Qwen/Qwen2.5-3B-Instruct"
+    model_id = "Qwen/Qwen2.5-1.5B-Instruct"
     options = _device_options()
-    device = "cuda:0" if options["device"] == 0 else "cpu"
+    device = options["device"]
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(
         model_id, dtype=options["dtype"], use_safetensors=True,
     ).to(device).eval()
-    logging.getLogger("uvicorn.error").info("Qwen: %s, %s", model.device, model.dtype)
+    logging.getLogger("app.ml").info("Qwen: %s, %s", model.device, model.dtype)
     return tokenizer, model
 
 
@@ -182,11 +171,7 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
 
 @cache
 def _speech_recognizer():
-    import torch
     from faster_whisper import WhisperModel
-
-    if torch.cuda.is_available():
-        return WhisperModel("small", device="cuda", compute_type="float16")
     return WhisperModel("small", device="cpu", compute_type="int8")
 
 
@@ -207,3 +192,16 @@ def ml_transcribe(path: Path) -> list[dict]:
                 "text": text,
             })
     return chunks
+
+_speech_lock = asyncio.Lock()
+_embedding_lock = asyncio.Lock()
+
+
+async def ml_process_video(path: Path) -> list[dict]:
+    async with _speech_lock:
+        return await asyncio.to_thread(ml_transcribe, path)
+
+
+async def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+    async with _embedding_lock:
+        return await asyncio.to_thread(_embed_texts, texts, is_query=is_query)
