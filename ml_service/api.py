@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -27,6 +28,16 @@ async def lifespan(app: FastAPI):
         import torch
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA unavailable for PyTorch")
+    if os.getenv("PRELOAD_MODELS") == "1":
+        logger = logging.getLogger("uvicorn.error")
+        for name, load in (
+            ("Whisper", pipeline._speech_recognizer),
+            ("E5", pipeline._embedding_model),
+            ("Qwen", pipeline._answer_generator),
+        ):
+            logger.info("Loading %s...", name)
+            await run_in_threadpool(load)
+            logger.info("%s ready", name)
     yield
 
 

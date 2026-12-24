@@ -8,6 +8,7 @@ if [[ -z "${ML_API_KEY:-}" ]]; then
 fi
 export ML_API_KEY="${ML_API_KEY:?Missing ML_API_KEY}"
 export REQUIRE_CUDA=1
+export PRELOAD_MODELS=1
 
 if ! command -v uv >/dev/null; then
     python3 -m venv .venv-bootstrap
