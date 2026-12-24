@@ -1,0 +1,9 @@
+*
+!requirements.txt
+!main.py
+!app/
+!app/**/*.py
+!app/*.py
+!sql/
+!sql/seed.sql
+**/__pycache__/

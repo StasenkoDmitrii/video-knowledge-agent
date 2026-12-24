@@ -1,5 +1,5 @@
 from app.config import ADMIN_ID, DATABASE_URL
-from app.ml.pipeline import ml_embed_texts
+from app.ml_client import ml_embed_texts
 import asyncio
 import asyncpg
 from datetime import date
@@ -15,6 +15,8 @@ async def db_connect():
     if not DATABASE_URL:
         raise RuntimeError("Не задана переменная окружения DATABASE_URL")
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
+
+    await db_pool.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS is_document boolean")
 
     seed_path = Path(__file__).resolve().parents[2] / "sql" / "seed.sql"
     if seed_path.exists():
@@ -206,25 +208,25 @@ async def db_delete_subject(subject_id: int) -> bool:
 async def db_save_video(
     group_id: int, subject_id: int, kind: str, title: str,
     lecture_date: date, file_id: str, uploaded_by: int,
-    channel_message_id: int,
+    channel_message_id: int, is_document: bool,
 ) -> int:
     return await _pool().fetchval(
         """INSERT INTO videos
            (subject_id, kind, title, lecture_date,
-            channel_message_id, file_id, uploaded_by, processing_status)
-           SELECT s.id, $3, $4, $5, $8, $6, $7, 'pending'
+            channel_message_id, file_id, uploaded_by, processing_status, is_document)
+           SELECT s.id, $3, $4, $5, $8, $6, $7, 'pending', $9
            FROM subjects s
            WHERE s.id = $2 AND s.group_id = $1
            RETURNING id""",
         group_id, subject_id, kind, title, lecture_date,
-        file_id, uploaded_by, channel_message_id,
+        file_id, uploaded_by, channel_message_id, is_document,
     )
 
 
 async def db_get_video(video_id: int) -> dict | None:
     row = await _pool().fetchrow(
         """SELECT v.id, s.group_id, v.subject_id, v.kind, v.title, v.lecture_date,
-                  v.channel_message_id, v.file_id, v.uploaded_by, v.processing_status, v.created_at
+                  v.channel_message_id, v.file_id, v.is_document, v.uploaded_by, v.processing_status, v.created_at
            FROM videos v
            JOIN subjects s ON s.id = v.subject_id
            WHERE v.id = $1""",
@@ -237,13 +239,6 @@ async def db_set_video_status(video_id: int, status: str) -> None:
     await _pool().execute(
         "UPDATE videos SET processing_status = $2 WHERE id = $1",
         video_id, status,
-    )
-
-
-async def db_update_video_file_id(video_id: int, file_id: str) -> None:
-    await _pool().execute(
-        "UPDATE videos SET file_id = $2 WHERE id = $1",
-        video_id, file_id,
     )
 
 
@@ -377,9 +372,7 @@ async def db_save_fragments(video_id: int, subject_id: int, chunks: list[dict]) 
     if not valid:
         return
     async with embedding_lock:
-        vectors = await asyncio.to_thread(
-            ml_embed_texts, [text for _, text in valid]
-        )
+        vectors = await ml_embed_texts([text for _, text in valid])
     async with _pool().acquire() as conn:
         async with conn.transaction():
             await conn.executemany(
@@ -411,14 +404,12 @@ async def db_search_fragments(group_id: int, subject_id: int, question: str) -> 
     if not videos:
         return []
     async with embedding_lock:
-        query_vector, = await asyncio.to_thread(
-            ml_embed_texts, [question], is_query=True
-        )
+        query_vector, = await ml_embed_texts([question], is_query=True)
     vector_literal = "[" + ",".join(str(float(x)) for x in query_vector) + "]"
     # Объединение трёх таблиц через WHERE
     rows = await _pool().fetch(
         """SELECT lf.text, v.id AS video_id, v.title, v.lecture_date,
-                  v.file_id, v.kind, lf.timecode,
+                  v.file_id, v.is_document, v.kind, lf.timecode,
                   lf.embedding <=> $3::vector(768) AS distance
            FROM lecture_fragments lf
            JOIN videos v ON v.id = lf.video_id
@@ -440,6 +431,7 @@ async def db_search_fragments(group_id: int, subject_id: int, question: str) -> 
         results[text]["locations"].append({
             "video_id": row["video_id"],
             "file_id": row["file_id"],
+            "is_document": row["is_document"],
             "kind": row["kind"],
             "title": row["title"],
             "lecture_date": row["lecture_date"].strftime("%d.%m.%Y"),
@@ -452,7 +444,7 @@ async def db_get_fragments_where_three_tables(group_id: int, term: str) -> list[
     # объединение 4 таблиц через WHERE
     rows = await _pool().fetch(
         """SELECT lf.id, lf.timecode, lf.text AS fragment_text,
-                  v.id AS video_id, v.file_id, v.kind, v.lecture_date,
+                  v.id AS video_id, v.file_id, v.is_document, v.kind, v.lecture_date,
                   v.title AS video_title, s.name AS subject_name
            FROM lecture_fragments lf, videos v, subjects s, groups g
            WHERE lf.video_id = v.id

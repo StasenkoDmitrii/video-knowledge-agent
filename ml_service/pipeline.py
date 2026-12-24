@@ -6,11 +6,8 @@ import logging
 import re
 import os
 import sys
-import subprocess
 from functools import cache
 from pathlib import Path
-
-_answer_lock = asyncio.Lock()
 
 if sys.platform == "win32":
     venv_nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
@@ -62,35 +59,32 @@ def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[flo
 
 @cache
 def _answer_generator():
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    model_id = "Qwen/Qwen2.5-3B-Instruct"
+    options = _device_options()
+    device = "cuda:0" if options["device"] == 0 else "cpu"
+    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id, dtype=options["dtype"], use_safetensors=True,
+    ).to(device).eval()
+    logging.getLogger("uvicorn.error").info("Qwen: %s, %s", model.device, model.dtype)
+    return tokenizer, model
+
+
+def _generate(messages: list[dict], max_tokens: int = 384, prefix: str = "") -> str:
     import torch
-    from huggingface_hub import hf_hub_download
-    from llama_cpp import Llama
 
-    model_path = hf_hub_download(
-        repo_id="Qwen/Qwen2.5-3B-Instruct-GGUF",
-        filename="qwen2.5-3b-instruct-q4_k_m.gguf",
-    )
-    return Llama(
-        model_path=model_path,
-        n_ctx=4096,  # хватит с запасом под 6000 символов текста + системный промпт
-        n_gpu_layers=-1 if torch.cuda.is_available() else 0,
-        verbose=False,
-    )
-
-
-def _generate(
-    messages: list[dict],
-    response_format: dict | None = None,
-    max_tokens: int = 384,
-) -> str:
-    output = _answer_generator().create_chat_completion(
-        messages=messages,
-        max_tokens=max_tokens,
-        temperature=0.2,
-        repeat_penalty=1.1,
-        response_format=response_format,
-    )
-    return output["choices"][0]["message"]["content"]
+    tokenizer, model = _answer_generator()
+    prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    inputs = tokenizer(prompt + prefix, add_special_tokens=False, return_tensors="pt").to(model.device)
+    with torch.inference_mode():
+        output = model.generate(
+            **inputs, max_new_tokens=max_tokens, do_sample=False, repetition_penalty=1.1,
+            pad_token_id=tokenizer.pad_token_id,
+        )
+    generated = output[0, inputs["input_ids"].shape[1]:]
+    return prefix + tokenizer.decode(generated, skip_special_tokens=True)
 
 
 def _parse_lecture_answer(response: str) -> tuple[str, list] | None:
@@ -131,7 +125,7 @@ async def ml_make_notes(chunks: list[dict]) -> str:
             {"role": "user", "content": transcript[:end]},
         ]
         async with _answer_lock:
-            part = await asyncio.to_thread(_generate, messages, None, 1024)
+            part = await asyncio.to_thread(_generate, messages, max_tokens=1024)
             notes.append(part.strip())
         transcript = transcript[end:].lstrip()
     return "\n\n".join(notes)
@@ -158,10 +152,11 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
     ]
     try:
         async with _answer_lock:
-            response = await asyncio.to_thread(
-                _generate, messages, response_format={"type": "json_object"}
-            )
+            response = await asyncio.to_thread(_generate, messages)
             result = _parse_lecture_answer(response)
+            if result is None:
+                retry = await asyncio.to_thread(_generate, messages, prefix='{"answer":"')
+                result = _parse_lecture_answer(retry)
     except Exception:
         logging.exception("Ошибка генерации ответа по лекциям")
         return "Не удалось получить ответ от модели. Попробуйте позже."
@@ -195,22 +190,9 @@ def _speech_recognizer():
     return WhisperModel("small", device="cpu", compute_type="int8")
 
 
-def ml_process_video(path: Path) -> list[dict]:
-    """Распознать русскую речь и вернуть сегменты с таймкодами в секундах."""
-    import imageio_ffmpeg
-    import numpy as np
-
-    audio = subprocess.run(
-        [imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-i", str(path),
-         "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"],
-        capture_output=True, check=True,
-    )
-    samples = np.frombuffer(audio.stdout, dtype="<f4").copy()
-    if not samples.size:
-        return []
-
+def ml_transcribe(path: Path) -> list[dict]:
     segments, _ = _speech_recognizer().transcribe(
-        samples,
+        str(path),
         language="ru",
         task="transcribe",
         vad_filter=True,

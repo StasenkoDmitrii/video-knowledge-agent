@@ -14,40 +14,43 @@
 * **ML:**
   * `Whisper` - транскрибация аудиодорожки из видео
   * `intfloat/multilingual-e5-base` - построение эмбеддингов для семантического поиска
-  * `Qwen2.5-3B-Instruct (GGUF / llama-cpp-python)` - генерация ответов и конспектов
+  * `Qwen2.5-3B-Instruct (PyTorch / Transformers)` - генерация ответов и конспектов
 * **Инфраструктура:** Docker, Docker-Compose
 
 ---
 
 ## Запуск
 
-### 1. Клонирование репозитория
+Бот работает с Telegram и PostgreSQL. Отдельный сервис FastAPI в `ml_service/` запускает Whisper, E5 и Qwen. Используйте один и тот же секрет ML_API_KEY на обеих машинах. Новый ключ можно создать командой `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+
+### GPU-сервер без Docker
+
+Для Ubuntu x86_64 с драйвером NVIDIA под CUDA 12.8 выполните от root в чистом каталоге.
+
 ```bash
-git clone https://github.com/StasenkoDmitrii/video-knowledge-agent
-cd video-knowledge-agent
+apt-get update && apt-get install -y git python3-venv libgomp1 tmux
+git clone -b ml_dev_branch --single-branch https://github.com/StasenkoDmitrii/video-knowledge-agent.git && cd video-knowledge-agent
+tmux new -s ml 'bash ml_service/start_gpu.sh'
 ```
 
-### 2. Настройка переменных окружения
-Скопируйте шаблон `.env.example` в `.env` и заполните своими данными:
-```bash
-cp .env.example .env
-```
-Необходимые переменные:
-* `BOT_TOKEN` - токен бота
-* `ADMIN_ID` - ваш Telegram ID
-* `DATABASE_URL` - адрес подключения к PostgreSQL
+Введите ML_API_KEY по запросу. Скрипт ставит зависимости в отдельное окружение, проверяет доступность CUDA и запускает API на 127.0.0.1:8000. Модели скачиваются при первом использовании. Для отключения от tmux нажмите Ctrl+B, затем D. Вернуться можно через `tmux attach -t ml`. После перезагрузки сервера повторите последнюю команду из каталога проекта.
 
-### 3. Запуск базы данных
-Поднимите контейнер с PostgreSQL и pgvector через Docker Compose:
-```bash
-docker compose up -d
+На ПК откройте туннель, заменив PORT и HOST данными сервера. Оставьте окно открытым.
+
+```sh
+ssh -N -o ExitOnForwardFailure=yes -L 8000:127.0.0.1:8000 -p PORT root@HOST
 ```
 
-### 4. Установка зависимостей и запуск бота
-Создайте виртуальное окружение, установите библиотеки и запустите `main.py`:
-```bash
-python -m venv .venv
-.venv\Scripts\activate
-pip install -r requirements.txt
-python main.py
+Проверьте `http://127.0.0.1:8000/health`. На ПК скопируйте .env.example в .env, заполните данные Telegram, ML_API_KEY и задайте `ML_API_URL=http://127.0.0.1:8000`. Запустите БД через `docker compose up -d database`, установите зависимости из requirements.txt и запустите main.py на ПК.
+
+### Docker Compose
+
+Для запуска всего проекта локально заполните .env по примеру .env.example и оставьте ML_API_URL пустым. Выполните `docker compose up -d --build`.
+
+На отдельном сервере достаточно задать ML_API_KEY в .env. Для NVIDIA нужны Docker Compose 2.30+, драйвер и NVIDIA Container Toolkit.
+
+```sh
+docker compose -f docker-compose.yaml -f compose.gpu.yaml up -d --build ml
 ```
+
+Для CPU выполните `docker compose up -d --build ml`. Модели сохраняются в томе models. API доступен через тот же SSH-туннель. Для запуска бота в контейнере с удалённым API задайте доступный из контейнера защищённый HTTPS-адрес в ML_API_URL и выполните `docker compose up -d --build bot`.

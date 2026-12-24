@@ -32,6 +32,7 @@ CREATE TABLE videos (
     lecture_date date NOT NULL,
     channel_message_id bigint NOT NULL UNIQUE,
     file_id text NOT NULL,
+    is_document boolean,
     uploaded_by bigint REFERENCES users (user_id) ON DELETE SET NULL,
     processing_status varchar(20) NOT NULL DEFAULT 'pending' CHECK (processing_status IN ('pending', 'processing', 'done', 'error')),
     created_at timestamptz NOT NULL DEFAULT now(),
