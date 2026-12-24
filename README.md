@@ -21,6 +21,17 @@
 
 ## Запуск
 
+### Весь проект на одном GPU-сервере
+
+На чистой Ubuntu 22.04 или 24.04 с NVIDIA и поддержкой CUDA 12.8 остановите локального бота и выполните от root в каталоге проекта `bash start_server.sh`. Укажите BOT_TOKEN, ADMIN_ID, API_ID и API_HASH. Скрипт создаёт отдельную БД vka в стандартном кластере PostgreSQL с локальной peer-аутентификацией и портом 5432. Данные с ПК не переносятся. Ключ ML генерируется автоматически. Настройки хранятся в `/opt/video-knowledge-agent/runtime/.env`.
+
+Supervisor запускает бота после готовности моделей и перезапускает процессы при сбоях. После перезагрузки контейнера снова выполните `bash start_server.sh`. Для обновления сначала остановите этот экземпляр Supervisor командой `supervisorctl -c /etc/video-knowledge-agent.conf shutdown`, затем выполните `git pull --ff-only && bash start_server.sh`.
+
+```bash
+supervisorctl -c /etc/video-knowledge-agent.conf status
+tail -f /opt/video-knowledge-agent/{ml,bot}.log
+```
+
 Бот работает с Telegram и PostgreSQL. Отдельный сервис FastAPI в `ml_service/` запускает Whisper, E5 и Qwen. Используйте один и тот же секрет ML_API_KEY на обеих машинах. Новый ключ можно создать командой `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
 ### GPU-сервер без Docker
