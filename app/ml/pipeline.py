@@ -1,15 +1,14 @@
+# I wrote this comment to add myself (@dmiptrv0) to the GitHub Contributors list.
 import asyncio
 import html
 import json
 import logging
-import re
 import os
-import sys
+import re
 import subprocess
+import sys
 from functools import cache
 from pathlib import Path
-
-_answer_lock = asyncio.Lock()
 
 if sys.platform == "win32":
     venv_nvidia = Path(sys.prefix) / "Lib" / "site-packages" / "nvidia"
@@ -19,12 +18,15 @@ if sys.platform == "win32":
             os.environ["PATH"] = str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
 
 _answer_lock = asyncio.Lock()
+_speech_lock = asyncio.Lock()
+_embedding_lock = asyncio.Lock()
+
 
 def _device_options():
     import torch
 
     if torch.cuda.is_available():
-        return {"device": 0, "dtype": torch.float16}
+        return {"device": "cuda:0", "dtype": torch.float16}
     return {"device": "cpu", "dtype": torch.float32}
 
 
@@ -35,12 +37,11 @@ def _embedding_model():
     model_id = "intfloat/multilingual-e5-base"
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     options = _device_options()
-    device = "cuda:0" if options["device"] == 0 else "cpu"
-    model = AutoModel.from_pretrained(model_id, dtype=options["dtype"]).to(device).eval()
+    model = AutoModel.from_pretrained(model_id, dtype=options["dtype"]).to(options["device"]).eval()
     return tokenizer, model
 
 
-def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+def _embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
     import torch
 
     tokenizer, model = _embedding_model()
@@ -69,10 +70,12 @@ def _answer_generator():
         repo_id="Qwen/Qwen2.5-3B-Instruct-GGUF",
         filename="qwen2.5-3b-instruct-q4_k_m.gguf",
     )
+    gpu_layers = -1 if torch.cuda.is_available() else 0
+    logging.getLogger("app.ml").info("Qwen GGUF loaded (n_gpu_layers=%s)", gpu_layers)
     return Llama(
         model_path=model_path,
-        n_ctx=4096,  # хватит с запасом под 6000 символов текста + системный промпт
-        n_gpu_layers=-1 if torch.cuda.is_available() else 0,
+        n_ctx=4096,
+        n_gpu_layers=gpu_layers,
         verbose=False,
     )
 
@@ -146,7 +149,7 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
     context = {i: f["text"] for i, f in enumerate(passages, start=1)}
     prompt = (
         "Кратко ответь на вопрос по-русски, используя только фрагменты лекций. "
-        'Выведи только JSON вида {"answer": "ответ", "sources": [1]} с номерами '
+        'Выведи только JSON вида {"answer": "ответ", "sources":} с номерами '
         'использованных фрагментов. Если ответа в материалах нет, верни {"answer": "", "sources": []}.'
     )
     messages = [
@@ -166,7 +169,7 @@ async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
         return "Не удалось получить ответ от модели. Попробуйте позже."
 
     if result is None:
-        logging.warning("Qwen дважды вернула ответ по лекциям в неожиданном формате")
+        logging.warning("Qwen вернула ответ по лекциям в неожиданном формате")
         return "Не удалось получить ответ от модели. Попробуйте позже."
 
     answer, sources = result
@@ -194,7 +197,7 @@ def _speech_recognizer():
     return WhisperModel("small", device="cpu", compute_type="int8")
 
 
-def ml_process_video(path: Path) -> list[dict]:
+def ml_transcribe(path: Path) -> list[dict]:
     """Распознать русскую речь и вернуть сегменты с таймкодами в секундах."""
     import imageio_ffmpeg
     import numpy as np
@@ -224,3 +227,13 @@ def ml_process_video(path: Path) -> list[dict]:
                 "text": text,
             })
     return chunks
+
+
+async def ml_process_video(path: Path) -> list[dict]:
+    async with _speech_lock:
+        return await asyncio.to_thread(ml_transcribe, path)
+
+
+async def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
+    async with _embedding_lock:
+        return await asyncio.to_thread(_embed_texts, texts, is_query=is_query)
