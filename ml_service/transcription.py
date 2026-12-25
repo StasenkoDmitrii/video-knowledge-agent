@@ -8,7 +8,7 @@ def _speech_recognizer():
     from faster_whisper import WhisperModel
 
     if torch.cuda.is_available():
-        return WhisperModel("small", device="cuda", compute_type="float16")
+        return WhisperModel("turbo", device="cuda", compute_type="float16")
     return WhisperModel("small", device="cpu", compute_type="int8")
 
 

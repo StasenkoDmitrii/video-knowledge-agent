@@ -1,4 +1,6 @@
 torch>=2.9,<3
+accelerate>=1.10,<2
+bitsandbytes>=0.48,<1
 fastapi==0.168.4
 uvicorn==0.58.0
 transformers==5.27.1

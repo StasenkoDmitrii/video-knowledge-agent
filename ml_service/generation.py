@@ -14,13 +14,22 @@ _answer_lock = asyncio.Lock()
 def _answer_generator():
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    model_id = "Qwen/Qwen2.5-3B-Instruct"
     options = _device_options()
-    device = "cuda:0" if options["device"] == 0 else "cpu"
+    gpu = options["device"] == 0
+    model_id = "Qwen/Qwen2.5-7B-Instruct" if gpu else "Qwen/Qwen2.5-3B-Instruct"
+    kwargs = {}
+    if gpu:
+        from transformers import BitsAndBytesConfig
+
+        kwargs["device_map"] = {"": 0}
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=options["dtype"],
+        )
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(
-        model_id, dtype=options["dtype"], use_safetensors=True,
-    ).to(device).eval()
+        model_id, dtype=options["dtype"], use_safetensors=True, **kwargs,
+    ).eval()
     logging.getLogger("uvicorn.error").info("Qwen: %s, %s", model.device, model.dtype)
     return tokenizer, model
 
