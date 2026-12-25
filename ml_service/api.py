@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from . import pipeline
+from .chunking import semantic_blocks
 
 bearer = HTTPBearer(auto_error=False)
 embedding_lock = asyncio.Lock()
@@ -59,6 +60,7 @@ class SummaryRequest(BaseModel):
 
 
 class Location(BaseModel):
+    video_id: int | None = None
     title: str
     timecode: str
     lecture_date: str
@@ -97,7 +99,8 @@ async def transcribe(request: Request):
             with path.open("rb") as stream:
                 if stream.read(4) != b"fLaC":
                     raise HTTPException(415, "Expected FLAC audio")
-            return await run_in_threadpool(pipeline.ml_transcribe, path)
+            segments = await run_in_threadpool(pipeline.ml_transcribe, path)
+            return await semantic_blocks(segments)
 
 
 @app.post("/embed", dependencies=[Depends(authorize)])
@@ -114,4 +117,4 @@ async def summarize(body: SummaryRequest):
 @app.post("/answer", dependencies=[Depends(authorize)])
 async def answer(body: AnswerRequest):
     result = await pipeline.ml_generate_answer(body.question, [p.model_dump() for p in body.fragments])
-    return {"answer": result}
+    return result

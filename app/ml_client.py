@@ -46,13 +46,26 @@ async def ml_make_notes(chunks: list[dict]) -> str:
     return result["notes"]
 
 
-async def ml_generate_answer(question: str, fragments: list[dict]) -> str:
-    passages = [
-        {"text": f["text"], "locations": [
-            {key: loc[key] for key in ("title", "lecture_date", "timecode")}
-            for loc in f["locations"]
-        ]}
-        for f in fragments
-    ]
+async def ml_generate_answer(question: str, fragments: list[dict]) -> tuple[str, dict]:
+    passages = []
+    locations = []
+    for fragment in fragments:
+        if not fragment["text"].strip():
+            continue
+        refs = []
+        for loc in fragment["locations"]:
+            if not loc.get("file_id"):
+                continue
+            refs.append({key: loc[key] for key in ("video_id", "title", "lecture_date", "timecode")})
+            locations.append(loc)
+        if refs:
+            passages.append({"text": fragment["text"], "locations": refs})
+
     result = await _post("/answer", json={"question": question, "fragments": passages})
-    return result["answer"]
+    # Only resolve indices into the candidates for this particular request.
+    videos = {}
+    for i in result.get("sources", []):
+        if type(i) is int and 1 <= i <= len(locations):
+            loc = locations[i - 1]
+            videos.setdefault(loc["file_id"], loc.get("is_document"))
+    return result["answer"], videos

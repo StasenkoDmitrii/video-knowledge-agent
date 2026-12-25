@@ -476,37 +476,17 @@ async def process_question(message: Message, state: FSMContext, bot: Bot):
     wait = await message.answer("Ищу ответ в материалах...")
     try:
         fragments = await queries.db_search_fragments(data["group_id"], data["subject_id"], message.text)
-        where_matches = await queries.db_get_fragments_where_three_tables(data["group_id"], message.text)
     except Exception:
         logging.exception("Ошибка поиска по материалам")
         await wait.edit_text("Не удалось выполнить поиск по материалам. Попробуйте позже.")
         return
 
     try:
-        answer = await ml_generate_answer(message.text, fragments)
+        answer, sources = await ml_generate_answer(message.text, fragments)
     except Exception:
         logging.exception("Ошибка обращения к сервису ответов")
         await wait.edit_text("Сервис ответов недоступен. Попробуйте позже.")
         return
-    if where_matches:
-        exact_lines = [
-            f"• [{html.escape(r['subject_name'])}] {html.escape(r['video_title'])} ({r['timecode']})"
-            for r in where_matches[:3]
-        ]
-        answer += "\n\n<b>Точные совпадения по словам:</b>\n" + "\n".join(exact_lines)
-
-    has_answer = "недостаточно информации" not in answer.lower()
-
-    sources = {}
-    if has_answer:
-        for frag in fragments:
-            for loc in frag.get("locations", []):
-                if loc.get("file_id"):
-                    sources.setdefault(loc["file_id"], loc.get("is_document"))
-    for row in where_matches:
-        if row.get("file_id"):
-            sources.setdefault(row["file_id"], row.get("is_document"))
-
     if not sources:
         await wait.edit_text(answer)
         return
@@ -518,8 +498,9 @@ async def process_question(message: Message, state: FSMContext, bot: Bot):
         await wait.edit_text(answer)
 
     # Telegram разрешает группировать документы только с другими документами.
-    for is_document, group in groupby(list(sources)[:10], key=sources.get):
-        ids = list(group)
+    batches = (list(group) for _, group in groupby(sources, key=sources.get))
+    for ids in (batch[i:i+10] for batch in batches for i in range(0, len(batch), 10)):
+        is_document = sources[ids[0]]
         try:
             if len(ids) == 1 or is_document is None:
                 for fid in ids:
