@@ -844,6 +844,13 @@ async def video_kind_back(message: Message, state: FSMContext):
     await go_headman_menu(message, state)
 
 
+async def update_processing_status(message: Message, text: str):
+    try:
+        await message.edit_text(text)
+    except TelegramAPIError:
+        logging.exception("Не удалось обновить статус обработки видео")
+
+
 @router.message(Screen.video_kind, F.text.in_({BTN_LECTURE, BTN_PRACTICE}))
 async def video_kind(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
@@ -868,38 +875,89 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
     )
 
     await queries.db_set_video_status(video_id, "processing")
-    await message.answer("Видео сохранено. Начинаю расшифровку.")
+
+    progress = await message.answer(
+        "Видео сохранено. Скачиваю файл..."
+    )
+
     await go_headman_menu(message, state)
+
     try:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "lecture"
+
             saved_path = await download_video_from_message(
                 chat_id=data["pending_chat_id"],
                 message_id=data["pending_message_id"],
                 destination=path,
             )
 
+            await update_processing_status(
+                progress,
+                "Видео скачано. Ожидаю начала обработки..."
+            )
+
             async with transcription_lock:
+                await update_processing_status(
+                    progress,
+                    "Извлекаю аудиодорожку и обрабатываю расшифровку..."
+                )
+
                 chunks = await ml_process_video(saved_path)
-        await queries.db_save_fragments(video_id, data["subject_id"], chunks)
+
+        await update_processing_status(
+            progress,
+            "Расшифровка получена. Сохраняю фрагменты..."
+        )
+
+        await queries.db_save_fragments(
+            video_id, data["subject_id"], chunks
+        )
+
         await queries.db_set_video_status(video_id, "done")
+
     except Exception:
         logging.exception("Ошибка расшифровки видео %s", video_id)
         await queries.db_set_video_status(video_id, "error")
-        await message.answer("Видео сохранено, но получить расшифровку не удалось.")
+
+        await update_processing_status(
+            progress,
+            "Видео сохранено, но получить расшифровку не удалось."
+        )
         return
-    await message.answer(f"Расшифровка завершена. Фрагментов: {len(chunks)}.")
+
+    await update_processing_status(
+        progress,
+        f"Расшифровка завершена. Фрагментов: {len(chunks)}.\n"
+        "Создаю конспект..."
+    )
+
     try:
         notes = await ml_make_notes(chunks)
+
+        if not notes:
+            raise RuntimeError("Получен пустой конспект")
+
+        await queries.db_save_note(
+            data["subject_id"], video_id,
+            lecture_date, title, notes
+        )
+
     except Exception:
         logging.exception("Ошибка создания конспекта для видео %s", video_id)
-        await message.answer("Расшифровка сохранена, но создать конспект не удалось.")
-        return
-    if notes:
-        await queries.db_save_note(
-            data["subject_id"], video_id, lecture_date, title, notes
+
+        await update_processing_status(
+            progress,
+            "Расшифровка сохранена, но создать конспект не удалось."
         )
-        await message.answer("Конспект готов. Он доступен в разделе «Конспекты».")
+        return
+
+    await update_processing_status(
+        progress,
+        f"Видео успешно обработано.\n"
+        f"Фрагментов: {len(chunks)}.\n"
+        "Конспект готов. Он доступен в разделе «Конспекты»."
+    )
 
 
 @router.message(Screen.video_kind)
