@@ -1,4 +1,9 @@
 import asyncio
+import os
+
+# до импорта app: config требует эти переменные
+os.environ.setdefault("BOT_TOKEN", "123:test")
+os.environ.setdefault("DATABASE_URL", "postgresql://test")
 
 from app.database import queries
 from app.ml import pipeline

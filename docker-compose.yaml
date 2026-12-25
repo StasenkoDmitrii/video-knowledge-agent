@@ -1,20 +1,57 @@
 services:
   database:
+    restart: unless-stopped
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: db_main
       POSTGRES_PASSWORD: db_main
       POSTGRES_DB: postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - ./sql/schema.sql:/docker-entrypoint-initdb.d/init.sql
       - pgdata:/var/lib/postgresql/data
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+      - ./sql/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "db_main", "-d", "postgres"]
       interval: 3s
       timeout: 3s
       retries: 20
 
+  bot:
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: app/Dockerfile
+    depends_on:
+      database:
+        condition: service_healthy
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:-}
+      ADMIN_ID: ${ADMIN_ID:-0}
+      API_ID: ${API_ID:-}
+      API_HASH: ${API_HASH:-}
+      DATABASE_URL: ${DATABASE_DOCKER_URL:-postgresql://db_main:db_main@database:5432/postgres}
+      ML_API_URL: ${ML_DOCKER_URL:-http://ml:8000}
+      ML_API_KEY: ${ML_API_KEY:-}
+
+  ml:
+    restart: unless-stopped
+    build: ./ml_service
+    environment:
+      ML_API_KEY: ${ML_API_KEY:-}
+    volumes:
+      - models:/models
+    ports:
+      - "${ML_BIND_ADDRESS:-127.0.0.1}:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      start_period: 30s
+      start_interval: 3s
+      timeout: 5s
+      retries: 3
+
 volumes:
   pgdata:
+  models:

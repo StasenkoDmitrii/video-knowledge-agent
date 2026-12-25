@@ -1,0 +1,5 @@
+*
+!main.py
+!app
+!sql/seed.sql
+**/__pycache__

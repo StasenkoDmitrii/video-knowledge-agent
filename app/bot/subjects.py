@@ -4,16 +4,18 @@ import logging
 import html
 import imageio_ffmpeg
 from app.database import queries
-from app.ml.pipeline import ml_generate_answer, ml_process_video, ml_make_notes
+from app.ml import ml_generate_answer, ml_process_video, ml_make_notes
 from app.bot.downloader import download_video_from_message
 from datetime import date, datetime
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from aiogram.exceptions import TelegramAPIError
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram import Bot, F
 from aiogram.filters import Command, CommandObject
-from aiogram.types import BufferedInputFile, FSInputFile, InputMediaVideo, Message
+from aiogram.types import BufferedInputFile, FSInputFile, InputMediaDocument, InputMediaVideo, Message
 
 from .screens import (
     router,
@@ -232,51 +234,74 @@ async def process_question(message: Message, state: FSMContext, bot: Bot):
         await wait.edit_text("Не удалось выполнить поиск по материалам. Попробуйте позже.")
         return
 
-    answer = await ml_generate_answer(message.text, fragments)
+    try:
+        answer, sources = await ml_generate_answer(message.text, fragments)
+    except Exception:
+        logging.exception("Ошибка обращения к сервису ответов")
+        await wait.edit_text("Сервис ответов недоступен. Попробуйте позже.")
+        return
+
+    parts = [answer]
     if where_matches:
         exact_lines = [
             f"• [{html.escape(r['subject_name'])}] {html.escape(r['video_title'])} ({r['timecode']})"
             for r in where_matches[:3]
         ]
-        answer += "\n\n<b>Точные совпадения по словам:</b>\n" + "\n".join(exact_lines)
+        parts.append("<b>Точные совпадения по словам:</b>\n" + "\n".join(exact_lines))
+        for row in where_matches:
+            if row.get("file_id"):
+                sources.setdefault(row["file_id"], row.get("is_document"))
+    answer = "\n\n".join(parts)
 
-    has_answer = "недостаточно информации" not in answer.lower()
-
-    file_ids: list[str] = []
-    if has_answer:
-        for frag in fragments:
-            for loc in frag.get("locations", []):
-                fid = loc.get("file_id")
-                if fid and fid not in file_ids:
-                    file_ids.append(fid)
-    for row in where_matches:
-        fid = row.get("file_id")
-        if fid and fid not in file_ids:
-            file_ids.append(fid)
-
-    if not file_ids:
+    caption = answer if len(answer) <= 1024 else None
+    if caption and sources:
+        await wait.delete()
+    elif len(answer) <= 4096:
         await wait.edit_text(answer)
-        return
+        caption = None
+    else:
+        await wait.delete()
+        await send_long(message, parts, separator="\n\n")
 
-    await wait.delete()
+    await send_materials(bot, message, sources, caption)
 
-    if len(answer) <= 1024:
-        media = [
-            InputMediaVideo(media=fid, caption=answer if i == 0 else None)
-            for i, fid in enumerate(file_ids[:10])
-        ]
+
+async def send_materials(bot: Bot, message: Message, sources: dict, caption: str | None):
+    # Telegram разрешает группировать документы только с другими документами.
+    batches = (list(group) for _, group in groupby(sources, key=sources.get))
+    for ids in (batch[i:i + 10] for batch in batches for i in range(0, len(batch), 10)):
+        is_document = sources[ids[0]]
         try:
-            await bot.send_media_group(chat_id=message.chat.id, media=media)
-            return
+            if len(ids) == 1 or is_document is None:
+                for fid in ids:
+                    await send_recording(bot, message.chat.id, fid, is_document, caption)
+                    caption = None
+            else:
+                media_type = InputMediaDocument if is_document else InputMediaVideo
+                media = [media_type(media=fid, caption=caption if i == 0 else None)
+                         for i, fid in enumerate(ids)]
+                await bot.send_media_group(chat_id=message.chat.id, media=media)
+                caption = None
         except TelegramAPIError:
-            logging.exception("Не удалось отправить медиагруппу с подписью")
+            logging.exception("Не удалось отправить материалы к ответу")
+            if caption:
+                await message.answer(caption)
+                caption = None
 
-    await message.answer(answer)
-    media = [InputMediaVideo(media=fid) for fid in file_ids[:10]]
-    try:
-        await bot.send_media_group(chat_id=message.chat.id, media=media)
-    except TelegramAPIError:
-        logging.exception("Не удалось отправить медиагруппу")
+
+async def send_recording(
+    bot: Bot, chat_id: int, file_id: str, is_document: bool | None,
+    caption: str | None, parse_mode: str | None = ParseMode.HTML,
+) -> None:
+    if not is_document:
+        try:
+            await bot.send_video(chat_id=chat_id, video=file_id, caption=caption, parse_mode=parse_mode)
+            return
+        except TelegramBadRequest:
+            if is_document is not None:
+                raise
+            # У старых записей тип загрузки неизвестен.
+    await bot.send_document(chat_id=chat_id, document=file_id, caption=caption, parse_mode=parse_mode)
 
 
 async def show_dates(message: Message, state: FSMContext, kind: str):
@@ -326,11 +351,10 @@ async def choose_date(message: Message, state: FSMContext, bot: Bot):
         }
         kind_ru = kind_labels.get(video["kind"], video["kind"])
         try:
-            await bot.send_video(
-                chat_id=message.chat.id,
-                video=video["file_id"],
-                parse_mode=None,
+            await send_recording(
+                bot, message.chat.id, video["file_id"], video["is_document"],
                 caption=f"{kind_ru}: {video['title']}\n{video['lecture_date']:%d.%m.%Y}",
+                parse_mode=None,
             )
         except TelegramAPIError:
             logging.exception("Не удалось переслать видео %s", item_id)
@@ -507,10 +531,33 @@ async def video_back(message: Message, state: FSMContext):
     await go_headman_menu(message, state)
 
 
-@router.message(
-    Screen.video,
-    F.video | (F.document & F.document.mime_type.startswith("video/"))
-)
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".mkv", ".avi",
+    ".webm", ".m4v", ".wmv", ".mpeg",
+    ".mpg", ".ts", ".3gp", ".flv",
+}
+
+
+def is_video_message(message: Message) -> bool:
+    if message.video:
+        return True
+
+    if not message.document:
+        return False
+
+    mime_type = (message.document.mime_type or "").lower()
+    extension = Path(message.document.file_name or "").suffix.lower()
+
+    return (
+        mime_type.startswith("video/")
+        or (
+            mime_type in {"", "application/octet-stream"}
+            and extension in VIDEO_EXTENSIONS
+        )
+    )
+
+
+@router.message(Screen.video, is_video_message)
 async def receive_video(message: Message, state: FSMContext):
     file_id = message.video.file_id if message.video else message.document.file_id
 
@@ -567,6 +614,42 @@ async def video_kind_back(message: Message, state: FSMContext):
     await go_headman_menu(message, state)
 
 
+async def update_processing_status(message: Message, text: str):
+    try:
+        await message.edit_text(text)
+    except TelegramAPIError:
+        logging.exception("Не удалось обновить статус обработки видео")
+
+
+async def convert_to_mp4(bot: Bot, chat_id: int, video_id: int, saved_path: Path, title: str) -> Path:
+    """Перекодировать в MP4, отправить как обычное видео и запомнить новый file_id."""
+    mp4_path = saved_path.with_suffix(".mp4")
+    if mp4_path != saved_path:
+        proc = await asyncio.create_subprocess_exec(
+            imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(saved_path),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+            "-c:a", "aac", "-movflags", "+faststart", str(mp4_path),
+        )
+        await proc.communicate()
+        if proc.returncode != 0 or not mp4_path.exists():
+            return saved_path
+
+    reader = imageio_ffmpeg.read_frames(str(mp4_path))
+    width, height = next(reader)["size"]
+    reader.close()
+
+    sent_mp4 = await bot.send_video(
+        chat_id=chat_id,
+        video=FSInputFile(mp4_path),
+        width=width,
+        height=height,
+        caption=f"Видео в формате MP4: {html.escape(title)}",
+    )
+    if sent_mp4.video:
+        await queries.db_update_video_file_id(video_id, sent_mp4.video.file_id)
+    return mp4_path
+
+
 @router.message(Screen.video_kind, F.text.in_({BTN_LECTURE, BTN_PRACTICE}))
 async def video_kind(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
@@ -585,12 +668,13 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
         title=title,
         lecture_date=lecture_date,
         file_id=data["pending_file_id"],
+        is_document=data["pending_is_document"],
         uploaded_by=message.from_user.id,
         channel_message_id=message.message_id,
     )
 
     await queries.db_set_video_status(video_id, "processing")
-    await message.answer("Видео сохранено. Начинаю расшифровку.")
+    progress = await message.answer("Видео сохранено. Скачиваю файл...")
     await go_headman_menu(message, state)
     try:
         with TemporaryDirectory() as directory:
@@ -601,56 +685,45 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
                 destination=path,
             )
 
-            is_mp4 = saved_path.suffix.lower() == ".mp4"
-            if not is_mp4 or data.get("pending_is_document"):
-                mp4_path = saved_path if is_mp4 else saved_path.with_suffix(".mp4")
-                converted = is_mp4
-                if not is_mp4:
-                    proc = await asyncio.create_subprocess_exec(
-                        imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", str(saved_path),
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
-                        "-c:a", "aac", "-movflags", "+faststart", str(mp4_path),
-                    )
-                    await proc.communicate()
-                    converted = proc.returncode == 0 and mp4_path.exists()
-                if converted:
-                    reader = imageio_ffmpeg.read_frames(str(mp4_path))
-                    meta = next(reader)
-                    reader.close()
-                    width, height = meta["size"]
+            if saved_path.suffix.lower() != ".mp4" or data.get("pending_is_document"):
+                await update_processing_status(progress, "Видео скачано. Конвертирую в MP4...")
+                try:
+                    saved_path = await convert_to_mp4(bot, message.chat.id, video_id, saved_path, title)
+                except Exception:
+                    # Без MP4 расшифровать всё равно можно, запись останется в исходном виде
+                    logging.exception("Не удалось сконвертировать видео %s", video_id)
 
-                    sent_mp4 = await bot.send_video(
-                        chat_id=message.chat.id,
-                        video=FSInputFile(mp4_path),
-                        width=width,
-                        height=height,
-                        caption=f"Видео в формате MP4: {html.escape(title)}",
-                    )
-                    if sent_mp4.video:
-                        await queries.db_update_video_file_id(video_id, sent_mp4.video.file_id)
-                    saved_path = mp4_path
-
+            await update_processing_status(progress, "Ожидаю начала обработки...")
             async with transcription_lock:
+                await update_processing_status(
+                    progress, "Извлекаю аудиодорожку и обрабатываю расшифровку...")
                 chunks = await ml_process_video(saved_path)
+        await update_processing_status(progress, "Расшифровка получена. Сохраняю фрагменты...")
         await queries.db_save_fragments(video_id, data["subject_id"], chunks)
         await queries.db_set_video_status(video_id, "done")
     except Exception:
         logging.exception("Ошибка расшифровки видео %s", video_id)
         await queries.db_set_video_status(video_id, "error")
-        await message.answer("Видео сохранено, но получить расшифровку не удалось.")
+        await update_processing_status(progress, "Видео сохранено, но получить расшифровку не удалось.")
         return
-    await message.answer(f"Расшифровка завершена. Фрагментов: {len(chunks)}.")
+    await update_processing_status(
+        progress, f"Расшифровка завершена. Фрагментов: {len(chunks)}.\nСоздаю конспект...")
     try:
         notes = await ml_make_notes(chunks)
-    except Exception:
-        logging.exception("Ошибка создания конспекта для видео %s", video_id)
-        await message.answer("Расшифровка сохранена, но создать конспект не удалось.")
-        return
-    if notes:
+        if not notes:
+            raise RuntimeError("Получен пустой конспект")
         await queries.db_save_note(
             data["subject_id"], video_id, lecture_date, title, notes
         )
-        await message.answer("Конспект готов. Он доступен в разделе «Конспекты».")
+    except Exception:
+        logging.exception("Ошибка создания конспекта для видео %s", video_id)
+        await update_processing_status(progress, "Расшифровка сохранена, но создать конспект не удалось.")
+        return
+    await update_processing_status(
+        progress,
+        f"Видео успешно обработано.\nФрагментов: {len(chunks)}.\n"
+        "Конспект готов. Он доступен в разделе «Конспекты».",
+    )
 
 
 @router.message(Screen.video_kind)

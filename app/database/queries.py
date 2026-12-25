@@ -1,5 +1,5 @@
 from app.config import ADMIN_ID, DATABASE_URL
-from app.ml.pipeline import ml_embed_texts
+from app.ml import ml_embed_texts
 import asyncio
 import asyncpg
 from datetime import date
@@ -23,6 +23,18 @@ async def db_connect():
     db_pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=10)
 
     await db_pool.execute("ALTER TABLE videos ADD COLUMN IF NOT EXISTS is_document boolean")
+    # Базы, созданные старой схемой: message_id уникален только в пределах одного чата
+    await db_pool.execute("""
+        DO $$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                       WHERE conname = 'videos_channel_message_id_key'
+                         AND conrelid = 'videos'::regclass) THEN
+                ALTER TABLE videos DROP CONSTRAINT videos_channel_message_id_key;
+                ALTER TABLE videos ADD UNIQUE (uploaded_by, channel_message_id);
+            END IF;
+        END $$
+    """)
 
     seed_path = Path(__file__).resolve().parents[2] / "sql" / "seed.sql"
     if seed_path.exists() and not await db_pool.fetchval("SELECT EXISTS (SELECT 1 FROM groups)"):
@@ -225,25 +237,25 @@ async def db_delete_subject(subject_id: int) -> bool:
 async def db_save_video(
     group_id: int, subject_id: int, kind: str, title: str,
     lecture_date: date, file_id: str, uploaded_by: int,
-    channel_message_id: int,
+    channel_message_id: int, is_document: bool,
 ) -> int:
     return await _pool().fetchval(
         """INSERT INTO videos
            (subject_id, kind, title, lecture_date,
-            channel_message_id, file_id, uploaded_by, processing_status)
-           SELECT s.id, $3, $4, $5, $8, $6, $7, 'pending'
+            channel_message_id, file_id, uploaded_by, processing_status, is_document)
+           SELECT s.id, $3, $4, $5, $8, $6, $7, 'pending', $9
            FROM subjects s
            WHERE s.id = $2 AND s.group_id = $1
            RETURNING id""",
         group_id, subject_id, kind, title, lecture_date,
-        file_id, uploaded_by, channel_message_id,
+        file_id, uploaded_by, channel_message_id, is_document,
     )
 
 
 async def db_get_video(video_id: int) -> dict | None:
     row = await _pool().fetchrow(
         """SELECT v.id, s.group_id, v.subject_id, v.kind, v.title, v.lecture_date,
-                  v.channel_message_id, v.file_id, v.uploaded_by, v.processing_status, v.created_at
+                  v.channel_message_id, v.file_id, v.is_document, v.uploaded_by, v.processing_status, v.created_at
            FROM videos v
            JOIN subjects s ON s.id = v.subject_id
            WHERE v.id = $1""",
@@ -261,7 +273,7 @@ async def db_set_video_status(video_id: int, status: str) -> None:
 
 async def db_update_video_file_id(video_id: int, file_id: str) -> None:
     await _pool().execute(
-        "UPDATE videos SET file_id = $2 WHERE id = $1",
+        "UPDATE videos SET file_id = $2, is_document = false WHERE id = $1",
         video_id, file_id,
     )
 
@@ -509,7 +521,7 @@ async def db_search_words(group_id: int, subject_id: int, question: str) -> list
         return []
     rows = await _pool().fetch(
         """SELECT lf.id, lf.timecode, lf.text AS fragment_text,
-                  v.id AS video_id, v.file_id, v.kind, v.lecture_date,
+                  v.id AS video_id, v.file_id, v.is_document, v.kind, v.lecture_date,
                   v.title AS video_title, s.name AS subject_name
            FROM lecture_fragments lf
            JOIN videos v ON v.id = lf.video_id

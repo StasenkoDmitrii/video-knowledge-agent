@@ -235,3 +235,5 @@ data/
 
 *.idea
 *.idea/
+logs/
+.venv-*/
