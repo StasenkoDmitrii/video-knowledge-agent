@@ -761,10 +761,33 @@ async def video_back(message: Message, state: FSMContext):
     await go_headman_menu(message, state)
 
 
-@router.message(
-    Screen.video,
-    F.video | (F.document & F.document.mime_type.startswith("video/"))
-)
+VIDEO_EXTENSIONS = {
+    ".mp4", ".mov", ".mkv", ".avi",
+    ".webm", ".m4v", ".wmv", ".mpeg",
+    ".mpg", ".ts", ".3gp", ".flv",
+}
+
+
+def is_video_message(message: Message) -> bool:
+    if message.video:
+        return True
+
+    if not message.document:
+        return False
+
+    mime_type = (message.document.mime_type or "").lower()
+    extension = Path(message.document.file_name or "").suffix.lower()
+
+    return (
+        mime_type.startswith("video/")
+        or (
+            mime_type in {"", "application/octet-stream"}
+            and extension in VIDEO_EXTENSIONS
+        )
+    )
+
+
+@router.message(Screen.video, is_video_message)
 async def receive_video(message: Message, state: FSMContext):
     file_id = message.video.file_id if message.video else message.document.file_id
 

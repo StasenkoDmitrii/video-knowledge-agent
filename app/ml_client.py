@@ -20,12 +20,23 @@ async def _post(path: str, **kwargs):
 async def ml_process_video(path: Path) -> list[dict]:
     # Временный каталог удаляет обработчик загрузки после расшифровки.
     audio = path.with_name("speech.flac")
+
     proc = await asyncio.create_subprocess_exec(
         imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
-        "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "flac", str(audio),
+        "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+        "-c:a", "flac", str(audio),
+        stderr=asyncio.subprocess.PIPE,
     )
-    if await proc.wait():
-        raise RuntimeError("Не удалось извлечь аудиодорожку")
+
+    _, stderr = await proc.communicate()
+
+    if proc.returncode != 0:
+        details = stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            f"Не удалось извлечь аудиодорожку "
+            f"(FFmpeg exit code {proc.returncode}): {details}"
+        )
+
     with audio.open("rb") as stream:
         return await _post("/transcribe", data=stream)
 
