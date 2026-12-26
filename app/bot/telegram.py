@@ -141,7 +141,7 @@ async def cmd_start(message: Message, state: FSMContext):
         "Это ИИ-агент базы знаний для студентов.\n"
         "Помогу найти лекции, конспекты и ответить на вопросы по материалам.\n\n"
         "Для начала введите номер вашей учебной группы.\n"
-        "Например: БИВТ25-6-1",
+        "Например: БИВТ-25-6-1",
         reply_markup=ReplyKeyboardRemove(),
     )
 
@@ -845,7 +845,14 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
     )
 
     await queries.db_set_video_status(video_id, "processing")
-    await message.answer("Видео сохранено. Начинаю расшифровку.")
+    async def notify(text: str):
+        try:
+            await message.answer(text)
+        except Exception:
+            logging.exception("Не удалось отправить статус видео %s", video_id)
+
+    await notify("Видео получено. Начинаю скачивание.")
+    downloaded = False
     await go_headman_menu(message, state)
     try:
         with TemporaryDirectory() as directory:
@@ -856,27 +863,33 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
                 destination=path,
             )
 
+            downloaded = True
             async with transcription_lock:
+                await notify("Видео скачано. Начинаю расшифровку.")
                 chunks = await ml_process_video(saved_path)
         await queries.db_save_fragments(video_id, data["subject_id"], chunks)
         await queries.db_set_video_status(video_id, "done")
     except Exception:
-        logging.exception("Ошибка расшифровки видео %s", video_id)
+        logging.exception("Ошибка обработки видео %s", video_id)
         await queries.db_set_video_status(video_id, "error")
-        await message.answer("Видео сохранено, но получить расшифровку не удалось.")
+        if downloaded:
+            await notify("Видео скачано, но получить расшифровку не удалось.")
+        else:
+            await notify("Не удалось скачать видео. Отправьте его ещё раз.")
         return
-    await message.answer(f"Расшифровка завершена. Фрагментов: {len(chunks)}.")
+    await notify("Расшифровка готова. Создаю конспект.")
     try:
         notes = await ml_make_notes(chunks)
-    except Exception:
-        logging.exception("Ошибка создания конспекта для видео %s", video_id)
-        await message.answer("Расшифровка сохранена, но создать конспект не удалось.")
-        return
-    if notes:
+        if not notes or not notes.strip():
+            raise ValueError("Пустой конспект")
         await queries.db_save_note(
             data["subject_id"], video_id, lecture_date, title, notes
         )
-        await message.answer("Конспект готов. Он доступен в разделе «Конспекты».")
+    except Exception:
+        logging.exception("Ошибка создания конспекта для видео %s", video_id)
+        await notify("Расшифровка сохранена, но создать конспект не удалось.")
+        return
+    await notify("Конспект готов. Он доступен в разделе «Конспекты».")
 
 
 @router.message(Screen.video_kind)

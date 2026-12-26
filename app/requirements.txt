@@ -4,4 +4,3 @@ asyncpg==0.32.0
 python-dotenv==1.2.4
 imageio-ffmpeg==0.8.2
 Telethon==1.46.0
-FastTelethonhelper==1.0.7
