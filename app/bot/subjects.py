@@ -6,6 +6,8 @@ import imageio_ffmpeg
 from app.database import queries
 from app.ml import ml_generate_answer, ml_process_video, ml_make_notes
 from app.bot.downloader import download_video_from_message
+from app.timing import measure_time
+from time import perf_counter
 from datetime import date, datetime
 from itertools import groupby
 from pathlib import Path
@@ -676,53 +678,109 @@ async def video_kind(message: Message, state: FSMContext, bot: Bot):
     await queries.db_set_video_status(video_id, "processing")
     progress = await message.answer("Видео сохранено. Скачиваю файл...")
     await go_headman_menu(message, state)
+
     try:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "lecture"
-            saved_path = await download_video_from_message(
-                chat_id=data["pending_chat_id"],
-                message_id=data["pending_message_id"],
-                destination=path,
-            )
+
+            with measure_time("download", video_id):
+                saved_path = await download_video_from_message(
+                    chat_id=data["pending_chat_id"],
+                    message_id=data["pending_message_id"],
+                    destination=path,
+                )
 
             if saved_path.suffix.lower() != ".mp4" or data.get("pending_is_document"):
-                await update_processing_status(progress, "Видео скачано. Конвертирую в MP4...")
-                try:
-                    saved_path = await convert_to_mp4(bot, message.chat.id, video_id, saved_path, title)
-                except Exception:
-                    # Без MP4 расшифровать всё равно можно, запись останется в исходном виде
-                    logging.exception("Не удалось сконвертировать видео %s", video_id)
-
-            await update_processing_status(progress, "Ожидаю начала обработки...")
-            async with transcription_lock:
                 await update_processing_status(
-                    progress, "Извлекаю аудиодорожку и обрабатываю расшифровку...")
-                chunks = await ml_process_video(saved_path)
-        await update_processing_status(progress, "Расшифровка получена. Сохраняю фрагменты...")
-        await queries.db_save_fragments(video_id, data["subject_id"], chunks)
+                    progress, "Видео скачано. Конвертирую в MP4..."
+                )
+                try:
+                    with measure_time("convert to MP4", video_id):
+                        saved_path = await convert_to_mp4(
+                            bot, message.chat.id, video_id, saved_path, title
+                        )
+                except Exception:
+                    # Без MP4 расшифровать всё равно можно,
+                    # запись останется в исходном виде
+                    logging.exception(
+                        "Не удалось сконвертировать видео %s", video_id
+                    )
+
+            await update_processing_status(
+                progress, "Ожидаю начала обработки..."
+            )
+
+            queued_at = perf_counter()
+
+            async with transcription_lock:
+                logging.info(
+                    "Video %s | queue wait | %.2f sec",
+                    video_id,
+                    perf_counter() - queued_at,
+                )
+
+                await update_processing_status(
+                    progress,
+                    "Извлекаю аудиодорожку и обрабатываю расшифровку..."
+                )
+
+                with measure_time("process video", video_id):
+                    chunks = await ml_process_video(saved_path, video_id=video_id)
+
+        await update_processing_status(
+            progress, "Расшифровка получена. Сохраняю фрагменты..."
+        )
+
+        with measure_time("index and save fragments", video_id):
+            await queries.db_save_fragments(
+                video_id, data["subject_id"], chunks
+            )
+
         await queries.db_set_video_status(video_id, "done")
+
     except Exception:
         logging.exception("Ошибка расшифровки видео %s", video_id)
         await queries.db_set_video_status(video_id, "error")
-        await update_processing_status(progress, "Видео сохранено, но получить расшифровку не удалось.")
-        return
-    await update_processing_status(
-        progress, f"Расшифровка завершена. Фрагментов: {len(chunks)}.\nСоздаю конспект...")
-    try:
-        notes = await ml_make_notes(chunks)
-        if not notes:
-            raise RuntimeError("Получен пустой конспект")
-        await queries.db_save_note(
-            data["subject_id"], video_id, lecture_date, title, notes
+        await update_processing_status(
+            progress,
+            "Видео сохранено, но получить расшифровку не удалось."
         )
-    except Exception:
-        logging.exception("Ошибка создания конспекта для видео %s", video_id)
-        await update_processing_status(progress, "Расшифровка сохранена, но создать конспект не удалось.")
         return
+
     await update_processing_status(
         progress,
-        f"Видео успешно обработано.\nФрагментов: {len(chunks)}.\n"
-        "Конспект готов. Он доступен в разделе «Конспекты».",
+        f"Расшифровка завершена. Фрагментов: {len(chunks)}.\n"
+        "Создаю конспект..."
+    )
+
+    try:
+        with measure_time("generate notes", video_id):
+            notes = await ml_make_notes(chunks)
+
+            if not notes:
+                raise RuntimeError("Получен пустой конспект")
+
+        with measure_time("save notes", video_id):
+            await queries.db_save_note(
+                data["subject_id"], video_id,
+                lecture_date, title, notes
+            )
+
+    except Exception:
+        logging.exception(
+            "Ошибка создания конспекта для видео %s", video_id
+        )
+        await update_processing_status(
+            progress,
+            "Расшифровка сохранена, но создать конспект не удалось."
+        )
+        return
+
+    await update_processing_status(
+        progress,
+        f"Видео успешно обработано.\n"
+        f"Фрагментов: {len(chunks)}.\n"
+        "Конспект готов. Он доступен в разделе «Конспекты»."
     )
 
 

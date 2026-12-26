@@ -9,9 +9,13 @@ from app.config import ML_API_URL
 from . import client, pipeline
 
 
-async def ml_process_video(path: Path) -> list[dict]:
-    backend = client if ML_API_URL else pipeline
-    return await backend.ml_process_video(path)
+async def ml_process_video(
+    path: Path, *, video_id: int | None = None
+) -> list[dict]:
+    if ML_API_URL:
+        return await client.ml_process_video(path, video_id=video_id)
+
+    return await pipeline.ml_process_video(path)
 
 
 async def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
