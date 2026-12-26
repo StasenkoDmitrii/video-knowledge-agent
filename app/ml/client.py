@@ -6,7 +6,7 @@ import aiohttp
 import imageio_ffmpeg
 
 from app.config import ML_API_KEY, ML_API_URL
-
+from app.timing import measure_time
 
 async def _post(path: str, **kwargs):
     headers = {"Authorization": f"Bearer {ML_API_KEY}"}
@@ -17,28 +17,31 @@ async def _post(path: str, **kwargs):
             return await response.json()
 
 
-async def ml_process_video(path: Path) -> list[dict]:
-    # Временный каталог удаляет обработчик загрузки после расшифровки.
+async def ml_process_video(
+    path: Path, *, video_id: int | None = None
+) -> list[dict]:
     audio = path.with_name("speech.flac")
 
-    proc = await asyncio.create_subprocess_exec(
-        imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
-        "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
-        "-c:a", "flac", str(audio),
-        stderr=asyncio.subprocess.PIPE,
-    )
-
-    _, stderr = await proc.communicate()
-
-    if proc.returncode != 0:
-        details = stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(
-            f"Не удалось извлечь аудиодорожку "
-            f"(FFmpeg exit code {proc.returncode}): {details}"
+    with measure_time("extract audio", video_id):
+        proc = await asyncio.create_subprocess_exec(
+            imageio_ffmpeg.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-y",
+            "-i", str(path), "-vn", "-ac", "1", "-ar", "16000",
+            "-c:a", "flac", str(audio),
+            stderr=asyncio.subprocess.PIPE,
         )
 
-    with audio.open("rb") as stream:
-        return await _post("/transcribe", data=stream)
+        _, stderr = await proc.communicate()
+
+        if proc.returncode != 0:
+            details = stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(
+                f"Не удалось извлечь аудиодорожку "
+                f"(FFmpeg exit code {proc.returncode}): {details}"
+            )
+
+    with measure_time("transcribe request", video_id):
+        with audio.open("rb") as stream:
+            return await _post("/transcribe", data=stream)
 
 
 async def ml_embed_texts(texts: list[str], *, is_query: bool = False) -> list[list[float]]:
